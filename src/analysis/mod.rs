@@ -9,9 +9,12 @@ mod javascript;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 
-use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Tree};
 
@@ -25,6 +28,8 @@ pub const ANALYSIS_PROFILE: &str = "astdiff.analysis.v1";
 pub const JAVASCRIPT_FRONTEND: &str = "tree-sitter-javascript";
 /// Grammar crate version pinned in `Cargo.lock`.
 pub const JAVASCRIPT_FRONTEND_VERSION: &str = "0.20.4";
+/// Maximum serialized Analysis input accepted by the public JSON reader.
+pub const MAX_ANALYSIS_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A deterministic 256-bit identity, kept distinct from row indexes and names.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +62,32 @@ impl Serialize for StableId {
     }
 }
 
+impl<'de> Deserialize<'de> for StableId {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let text = String::deserialize(deserializer)?;
+        if text.len() != 64
+            || !text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return Err(D::Error::custom(
+                "stable ID must be 64 lowercase hex digits",
+            ));
+        }
+        let mut bytes = [0u8; 32];
+        for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+            let high = (chunk[0] as char).to_digit(16).expect("validated hex") as u8;
+            let low = (chunk[1] as char).to_digit(16).expect("validated hex") as u8;
+            bytes[index] = (high << 4) | low;
+        }
+        Ok(Self(bytes))
+    }
+}
+
 /// Supported source-language identities with explicit numeric codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -66,7 +97,8 @@ pub enum Language {
 }
 
 /// One syntax node in deterministic pre-order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnalysisNode {
     pub id: StableId,
     pub parent: Option<u32>,
@@ -78,7 +110,7 @@ pub struct AnalysisNode {
 }
 
 /// Language-neutral lexical-scope categories.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum AnalysisScopeKind {
     Global = 1,
@@ -90,7 +122,8 @@ pub enum AnalysisScopeKind {
 
 /// One lexical scope. Row indexes are local references; `id` is the durable
 /// artifact-local identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnalysisScope {
     pub id: StableId,
     pub parent: Option<u32>,
@@ -101,7 +134,7 @@ pub struct AnalysisScope {
 }
 
 /// Language-neutral symbol categories.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum AnalysisSymbolKind {
     Function = 1,
@@ -115,7 +148,8 @@ pub enum AnalysisSymbolKind {
 }
 
 /// One lexical binding. Its identity never contains its spelling.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnalysisSymbol {
     pub id: StableId,
     pub declaration_node: u32,
@@ -127,7 +161,7 @@ pub struct AnalysisSymbol {
 }
 
 /// The lexical operation performed by an identifier occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum AnalysisReferenceRole {
     Read = 1,
@@ -139,7 +173,8 @@ pub enum AnalysisReferenceRole {
 }
 
 /// One lexical identifier occurrence, ordered by resolved symbol then source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnalysisReference {
     pub id: StableId,
     pub node: u32,
@@ -149,7 +184,7 @@ pub struct AnalysisReference {
 }
 
 /// Result of resolving a reference through lexical scope parents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum AnalysisResolution {
     Resolved = 1,
@@ -158,7 +193,8 @@ pub enum AnalysisResolution {
 }
 
 /// One reference-to-symbol resolution record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnalysisDefUse {
     pub id: StableId,
     pub reference: u32,
@@ -167,7 +203,7 @@ pub struct AnalysisDefUse {
 }
 
 /// Static shape of a call expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum AnalysisCallKind {
     Direct = 1,
@@ -177,7 +213,8 @@ pub enum AnalysisCallKind {
 }
 
 /// One direct, member, constructor, or dynamic call site.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnalysisCall {
     pub id: StableId,
     pub node: u32,
@@ -188,7 +225,7 @@ pub struct AnalysisCall {
 }
 
 /// A capability deliberately absent from this first adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u16)]
 pub enum LossCode {
     SourceMapLineageUnavailable = 1,
@@ -199,14 +236,16 @@ pub enum LossCode {
 }
 
 /// Machine-readable loss record. `message` indexes the shared string table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LossRecord {
     pub code: LossCode,
     pub message: u32,
 }
 
 /// Deterministic language-neutral analysis of one source artifact.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Analysis {
     pub version: u32,
     pub profile: String,
@@ -228,6 +267,39 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    /// Read a bounded, validated full Analysis JSON artifact.
+    pub fn read_json(path: &Path) -> Result<Self> {
+        let length = fs::metadata(path)
+            .with_context(|| format!("failed to inspect Analysis at {}", path.display()))?
+            .len();
+        if length > MAX_ANALYSIS_JSON_BYTES {
+            bail!("Analysis JSON exceeds the read limit");
+        }
+        let file = File::open(path)
+            .with_context(|| format!("failed to open Analysis at {}", path.display()))?;
+        Self::from_json_reader(file)
+    }
+
+    /// Decode and validate a full Analysis JSON artifact from bytes.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() as u64 > MAX_ANALYSIS_JSON_BYTES {
+            bail!("Analysis JSON exceeds the read limit");
+        }
+        let analysis: Self = serde_json::from_slice(bytes)?;
+        analysis.validate()?;
+        Ok(analysis)
+    }
+
+    /// Decode from a stream while enforcing the cap even if file metadata is
+    /// unavailable or the file grows after inspection.
+    pub fn from_json_reader<R: Read>(reader: R) -> Result<Self> {
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_ANALYSIS_JSON_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        Self::from_json_bytes(&bytes)
+    }
+
     /// Build the Phase-5 JavaScript analysis without changing the current diff
     /// or dump pipeline.
     pub fn from_javascript(source: &str, tree: &Tree) -> Result<Self> {
@@ -248,6 +320,7 @@ impl Analysis {
             tree.root_node(),
             None,
             0,
+            source.len(),
             &mut strings,
             &mut nodes,
             &mut node_lookup,
@@ -255,7 +328,7 @@ impl Analysis {
 
         let mut scope_analyzer = ScopeAnalyzer::new();
         scope_analyzer.analyze(tree.root_node(), source)?;
-        let (scopes, scope_rows) = collect_scopes(&scope_analyzer)?;
+        let (scopes, scope_rows) = collect_scopes(&scope_analyzer, source.len())?;
 
         let graph = javascript::extract_graph(
             tree.root_node(),
@@ -693,14 +766,25 @@ fn collect_nodes(
     node: Node<'_>,
     parent: Option<u32>,
     child_ordinal: u32,
+    source_length: usize,
     strings: &mut StringInterner,
     nodes: &mut Vec<AnalysisNode>,
     lookup: &mut HashMap<usize, u32>,
 ) -> Result<u32> {
     let index = u32::try_from(nodes.len())?;
     let kind = strings.intern(node.kind())?;
-    let start_byte = u64::try_from(node.start_byte())?;
-    let end_byte = u64::try_from(node.end_byte())?;
+    // Tree-sitter may begin the program after leading trivia. The analysis
+    // root represents the whole source artifact; child spans remain verbatim.
+    let start_byte = if parent.is_none() {
+        0
+    } else {
+        u64::try_from(node.start_byte())?
+    };
+    let end_byte = if parent.is_none() {
+        u64::try_from(source_length)?
+    } else {
+        u64::try_from(node.end_byte())?
+    };
     let flags = u8::from(node.is_named())
         | (u8::from(node.is_extra()) << 1)
         | (u8::from(node.is_error()) << 2)
@@ -730,7 +814,15 @@ fn collect_nodes(
     if cursor.goto_first_child() {
         let mut ordinal = 0u32;
         loop {
-            collect_nodes(cursor.node(), Some(index), ordinal, strings, nodes, lookup)?;
+            collect_nodes(
+                cursor.node(),
+                Some(index),
+                ordinal,
+                source_length,
+                strings,
+                nodes,
+                lookup,
+            )?;
             ordinal = ordinal
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("syntax node has too many children"))?;
@@ -742,7 +834,10 @@ fn collect_nodes(
     Ok(index)
 }
 
-fn collect_scopes(analyzer: &ScopeAnalyzer) -> Result<(Vec<AnalysisScope>, HashMap<String, u32>)> {
+fn collect_scopes(
+    analyzer: &ScopeAnalyzer,
+    source_length: usize,
+) -> Result<(Vec<AnalysisScope>, HashMap<String, u32>)> {
     let mut source_scopes = analyzer.get_scopes().values().collect::<Vec<_>>();
     source_scopes.sort_by_key(|scope| {
         (
@@ -763,8 +858,18 @@ fn collect_scopes(analyzer: &ScopeAnalyzer) -> Result<(Vec<AnalysisScope>, HashM
             .as_ref()
             .and_then(|parent| rows.get(parent).copied());
         let parent_row = parent.unwrap_or(u32::MAX);
-        let start = u64::try_from(scope.start_byte)?;
-        let end = u64::try_from(scope.end_byte)?;
+        // The global lexical scope has the same artifact boundary as the
+        // analysis root, even when Tree-sitter excludes leading trivia.
+        let start = if scope.scope_type == ScopeType::Global {
+            0
+        } else {
+            u64::try_from(scope.start_byte)?
+        };
+        let end = if scope.scope_type == ScopeType::Global {
+            u64::try_from(source_length)?
+        } else {
+            u64::try_from(scope.end_byte)?
+        };
         let depth = u32::try_from(scope.depth)?;
         let id = stable_id(
             b"astdiff/scope/v1",
@@ -854,6 +959,74 @@ mod tests {
         let analysis = analyze("const answer = 42;");
         assert_eq!(analysis.losses.len(), 5);
         assert!(analysis.validate().is_ok());
+    }
+
+    #[test]
+    fn javascript_analysis_root_and_global_scope_cover_leading_trivia() {
+        for source in [
+            "  \n\tlet value = 1;  \n",
+            " // first\nlet value = 1; // last\n  ",
+            " /* first */\nlet value = 1; /* last */\n",
+        ] {
+            let mut parser = JsParser::new().unwrap();
+            let tree = parser.parse(source).unwrap();
+            let first_child = tree.root_node().child(0).unwrap();
+            let analysis = Analysis::from_javascript(source, &tree).unwrap();
+            assert_eq!(
+                (analysis.nodes[0].start_byte, analysis.nodes[0].end_byte),
+                (0, source.len() as u64)
+            );
+            assert_eq!(
+                (analysis.scopes[0].start_byte, analysis.scopes[0].end_byte),
+                (0, source.len() as u64)
+            );
+            assert_eq!(
+                (analysis.nodes[1].start_byte, analysis.nodes[1].end_byte),
+                (
+                    first_child.start_byte() as u64,
+                    first_child.end_byte() as u64
+                )
+            );
+            assert!(analysis.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn javascript_analysis_keeps_utf8_declaration_offsets_with_shebang() {
+        let source = "#!/usr/bin/env node\n/* λ */\nconst café = 1; // Ω\n";
+        let analysis = analyze(source);
+        assert_eq!(
+            (analysis.nodes[0].start_byte, analysis.nodes[0].end_byte),
+            (0, source.len() as u64)
+        );
+        let symbol = analysis
+            .symbols
+            .iter()
+            .find(|symbol| analysis.strings[symbol.name as usize] == "café")
+            .unwrap();
+        let declaration = &analysis.nodes[symbol.declaration_node as usize];
+        assert_eq!(declaration.start_byte, source.find("café").unwrap() as u64);
+        assert_eq!(
+            declaration.end_byte,
+            (source.find("café").unwrap() + "café".len()) as u64
+        );
+    }
+
+    #[test]
+    fn rendered_comment_first_javascript_remains_analyzable() {
+        use crate::naming::SemanticNameDocument;
+        use crate::render::{render_semantic_names, RenderFormat};
+
+        let source = "// @bun\nlet value = 1;\n";
+        let analysis = analyze(source);
+        let names = SemanticNameDocument::from_analysis(&analysis, true).unwrap();
+        for format in [RenderFormat::Pretty, RenderFormat::Preserve] {
+            let rendered = render_semantic_names(&names, &analysis, source, format).unwrap();
+            let reparsed = analyze(&rendered);
+            assert_eq!(reparsed.nodes[0].start_byte, 0);
+            assert_eq!(reparsed.nodes[0].end_byte, rendered.len() as u64);
+            assert_eq!(reparsed.symbols.len(), analysis.symbols.len());
+        }
     }
 
     #[test]
@@ -1028,6 +1201,134 @@ mod tests {
     }
 
     #[test]
+    fn javascript_for_of_declaration_has_resolved_binding_and_uses() {
+        let analysis = analyze(
+            "function count(items) { let total = 0; for (const item of items) total += item; return total; }",
+        );
+        let item = analysis
+            .symbols
+            .iter()
+            .enumerate()
+            .find(|(_, symbol)| analysis.strings[symbol.name as usize] == "item")
+            .expect("loop binding");
+        assert_eq!(item.1.kind, AnalysisSymbolKind::Const);
+        assert_eq!(item.1.reference_count, 1);
+        assert_eq!(
+            analysis.scopes[item.1.scope as usize].kind,
+            AnalysisScopeKind::Block
+        );
+        let use_row = item.1.reference_first as usize;
+        assert_eq!(analysis.def_uses[use_row].symbol, Some(item.0 as u32));
+        assert_eq!(
+            analysis.def_uses[use_row].resolution,
+            AnalysisResolution::Resolved
+        );
+        assert_eq!(
+            analysis.references[use_row].role,
+            AnalysisReferenceRole::Read
+        );
+    }
+
+    #[test]
+    fn javascript_for_of_object_default_and_rest_bindings_resolve() {
+        let analysis = analyze(
+            "function sum(values, fallback) { let out = 0; for (const {value = fallback, ...rest} of values) out += value + rest.extra; return out; }",
+        );
+        for name in ["value", "rest"] {
+            let (row, symbol) = analysis
+                .symbols
+                .iter()
+                .enumerate()
+                .find(|(_, symbol)| analysis.strings[symbol.name as usize] == name)
+                .expect("loop destructuring binding");
+            assert_eq!(symbol.kind, AnalysisSymbolKind::Const);
+            assert_eq!(
+                analysis.scopes[symbol.scope as usize].kind,
+                AnalysisScopeKind::Block
+            );
+            assert_eq!(symbol.reference_count, 1);
+            let use_row = symbol.reference_first as usize;
+            assert_eq!(analysis.def_uses[use_row].symbol, Some(row as u32));
+            assert_eq!(
+                analysis.def_uses[use_row].resolution,
+                AnalysisResolution::Resolved
+            );
+            assert_eq!(
+                analysis.references[use_row].role,
+                AnalysisReferenceRole::Read
+            );
+        }
+    }
+
+    #[test]
+    fn javascript_for_of_shadow_and_closure_capture_resolve_to_distinct_bindings() {
+        let analysis = analyze(
+            "function collect(items) { let item = 'outside'; for (const item of items) { sink(() => item); } return item; }",
+        );
+        let items = analysis
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| analysis.strings[symbol.name as usize] == "item")
+            .collect::<Vec<_>>();
+        assert_eq!(items.len(), 2);
+        let outer = items
+            .iter()
+            .find(|(_, symbol)| symbol.kind == AnalysisSymbolKind::Let)
+            .unwrap();
+        let inner = items
+            .iter()
+            .find(|(_, symbol)| symbol.kind == AnalysisSymbolKind::Const)
+            .unwrap();
+        assert_ne!(outer.0, inner.0);
+        assert_eq!(outer.1.reference_count, 1);
+        assert_eq!(inner.1.reference_count, 1);
+        for (row, symbol) in [outer, inner] {
+            let use_row = symbol.reference_first as usize;
+            assert_eq!(analysis.def_uses[use_row].symbol, Some(*row as u32));
+            assert_eq!(
+                analysis.def_uses[use_row].resolution,
+                AnalysisResolution::Resolved
+            );
+            assert_eq!(
+                analysis.references[use_row].role,
+                AnalysisReferenceRole::Read
+            );
+        }
+        assert_eq!(
+            analysis.scopes[outer.1.scope as usize].kind,
+            AnalysisScopeKind::Function
+        );
+        assert_eq!(
+            analysis.scopes[inner.1.scope as usize].kind,
+            AnalysisScopeKind::Block
+        );
+    }
+
+    #[test]
+    fn javascript_var_for_of_binding_is_visible_after_loop() {
+        let analysis = analyze("function last(items) { for (var item of items) {} return item; }");
+        let (row, symbol) = analysis
+            .symbols
+            .iter()
+            .enumerate()
+            .find(|(_, symbol)| analysis.strings[symbol.name as usize] == "item")
+            .unwrap();
+        assert_eq!(symbol.kind, AnalysisSymbolKind::Var);
+        assert_eq!(
+            analysis.scopes[symbol.scope as usize].kind,
+            AnalysisScopeKind::Function
+        );
+        assert_eq!(symbol.reference_count, 1);
+        let use_row = symbol.reference_first as usize;
+        assert_eq!(analysis.def_uses[use_row].symbol, Some(row as u32));
+        assert_eq!(
+            analysis.def_uses[use_row].resolution,
+            AnalysisResolution::Resolved
+        );
+    }
+
+    #[test]
     fn javascript_member_bases_remain_reads_when_members_are_written() {
         let analysis =
             analyze("let obj = {}, key = 'x'; obj.x = 1; obj.x++; obj[key] = 2; obj[key]++;");
@@ -1111,5 +1412,45 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn full_analysis_json_round_trips_and_rejects_unknown_fields() {
+        let analysis = analyze("function sample(value) { return value + 1; }");
+        let original = serde_json::to_vec(&analysis).unwrap();
+        let decoded = Analysis::from_json_bytes(&original).unwrap();
+        assert_eq!(decoded, analysis);
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), original);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("analysis.json");
+        fs::write(&path, &original).unwrap();
+        assert_eq!(Analysis::read_json(&path).unwrap(), analysis);
+
+        let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        value["unexpected"] = serde_json::json!(true);
+        assert!(Analysis::from_json_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn full_analysis_json_rejects_noncanonical_stable_ids() {
+        let analysis = analyze("let value = 1; value;");
+        let mut value = serde_json::to_value(&analysis).unwrap();
+        let original = value["symbols"][0]["id"].as_str().unwrap().to_string();
+        value["symbols"][0]["id"] = serde_json::json!(format!("A{}", &original[1..]));
+        assert!(Analysis::from_json_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+        value["symbols"][0]["id"] = serde_json::json!("1234");
+        assert!(Analysis::from_json_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn full_analysis_json_reader_enforces_metadata_and_stream_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oversize.json");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_ANALYSIS_JSON_BYTES + 1).unwrap();
+        assert!(Analysis::read_json(&path).is_err());
+        let stream = std::io::repeat(b' ').take(MAX_ANALYSIS_JSON_BYTES + 1);
+        assert!(Analysis::from_json_reader(stream).is_err());
     }
 }

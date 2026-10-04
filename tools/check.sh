@@ -15,4 +15,5 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 shellcheck tools/*.sh
+python3 -m unittest discover -s tests -p 'test_*.py'
 git diff --check

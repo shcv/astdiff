@@ -180,6 +180,19 @@ impl SourceMap {
         }
     }
 
+    /// Return mappings only when a segment starts at this exact generated
+    /// UTF-16 position. Unlike `lookup_all`, this never borrows a preceding
+    /// segment's name or original location.
+    pub fn lookup_exact_all(&self, generated: GeneratedPosition) -> Vec<OriginalPosition> {
+        match self.lookup_group(generated) {
+            LookupGroup::Found {
+                generated: found,
+                positions,
+            } if found == generated => positions,
+            _ => Vec::new(),
+        }
+    }
+
     pub fn compose_lookup(
         outer: &SourceMap,
         inner: &SourceMap,
@@ -849,6 +862,40 @@ mod tests {
                 .as_deref(),
             Some("a")
         );
+    }
+
+    #[test]
+    fn exact_lookup_rejects_preceding_segments_and_keeps_duplicates() {
+        let basic =
+            parse(r#"{"version":3,"sources":["a","b"],"names":["label"],"mappings":"AAAAA,ACAA"}"#);
+        let exact = basic.lookup_exact_all(GeneratedPosition { line: 0, column: 0 });
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact[0].name.as_deref(), Some("label"));
+        assert!(basic
+            .lookup_exact_all(GeneratedPosition { line: 0, column: 1 })
+            .is_empty());
+        assert_eq!(
+            basic
+                .lookup_all(GeneratedPosition { line: 0, column: 1 })
+                .len(),
+            2
+        );
+
+        let indexed = parse(
+            r#"{"version":3,"sections":[{"offset":{"line":1,"column":4},"map":{"version":3,"sources":["a"],"names":[],"mappings":"AAAA"}}]}"#,
+        );
+        assert_eq!(
+            indexed
+                .lookup_exact_all(GeneratedPosition { line: 1, column: 4 })
+                .len(),
+            1
+        );
+        assert!(indexed
+            .lookup_exact_all(GeneratedPosition { line: 1, column: 5 })
+            .is_empty());
+        assert!(indexed
+            .lookup_exact_all(GeneratedPosition { line: 2, column: 0 })
+            .is_empty());
     }
 
     #[test]

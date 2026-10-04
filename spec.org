@@ -5,6 +5,8 @@
 builds a validated in-memory analysis IR, matches symbol lineage between exact
 analysis identities, maintains reviewable semantic-name state, and can render
 an immutable target input into a separate renamed/pretty-printed artifact.
+Restoration generations preserve hypothetical names and portable source maps
+across releases; an optional model runner handles bounded naming requests.
 
 The authoritative component contracts are:
 
@@ -12,6 +14,8 @@ The authoritative component contracts are:
 - =docs/analysis-ir.org=: analysis model, identities, and
   verification boundary;
 - =docs/lineage.org=: bounded structural matching and semantic-name review;
+- =docs/restore-workflow.org=: naming decisions, persistent snapshots, maps, and updates;
+- =docs/model-runner.org=: provider protocol, request budgets, repair, and resume;
 - =docs/corpus-plan.org=: generic generated/public/external evaluation plan;
 - =spec/comprehensive-dump-format.md=: current legacy dump boundary and its
   explicitly proposed extensions; and
@@ -20,6 +24,6 @@ The authoritative component contracts are:
 The line-oriented mapping format used by =astdiff canon --map= is a legacy
 canonicalization interface.  It is keyed by canonical spelling and must not
 be used as cross-version symbol identity or as the semantic-name review
-format.  LLM or human review uses the strict bounded JSON and audited CLI in
-=docs/lineage.org=; raw source and arbitrary string-table data are not part of
-that packet.
+format. The lower-level =names= review document and the =restore= JSONL
+decisions are distinct formats. Restore tasks intentionally include bounded
+source excerpts; redacted lineage reports omit source text and names.

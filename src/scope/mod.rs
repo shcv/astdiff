@@ -94,11 +94,11 @@ impl ScopeAnalyzer {
             "variable_declaration" | "lexical_declaration" => {
                 self.handle_variable_declaration(node, source)?;
             }
-            "function_declaration" => {
+            "function_declaration" | "generator_function_declaration" => {
                 self.handle_function_declaration(node, source)?;
                 scope_changed = true;
             }
-            "function_expression" => {
+            "function_expression" | "generator_function" => {
                 self.handle_function_expression(node, source)?;
                 scope_changed = true;
             }
@@ -279,12 +279,13 @@ impl ScopeAnalyzer {
         match pattern_node.kind() {
             "identifier" | "shorthand_property_identifier_pattern" => {
                 let name = &source[pattern_node.byte_range()];
+                let is_hoisted = matches!(kind, VariableKind::Var);
                 self.add_variable_to_current_scope(
                     name.to_string(),
                     kind,
                     pattern_node.start_position(),
                     pattern_node.start_byte(),
-                    false,
+                    is_hoisted,
                 );
             }
             "object_pattern" => {
@@ -293,7 +294,7 @@ impl ScopeAnalyzer {
             "array_pattern" => {
                 self.handle_array_pattern(pattern_node, source, kind)?;
             }
-            "assignment_pattern" => {
+            "assignment_pattern" | "object_assignment_pattern" => {
                 if let Some(left) = pattern_node.child_by_field_name("left") {
                     self.handle_pattern(left, source, kind)?;
                 }
@@ -332,7 +333,7 @@ impl ScopeAnalyzer {
                                         kind.clone(),
                                         value.start_position(),
                                         value.start_byte(),
-                                        false,
+                                        matches!(kind, VariableKind::Var),
                                     );
                                 }
                                 "object_pattern" | "array_pattern" | "assignment_pattern"
@@ -350,8 +351,11 @@ impl ScopeAnalyzer {
                             kind.clone(),
                             child.start_position(),
                             child.start_byte(),
-                            false,
+                            matches!(kind, VariableKind::Var),
                         );
+                    }
+                    "object_assignment_pattern" => {
+                        self.handle_pattern(child, source, kind.clone())?;
                     }
                     "rest_pattern" => {
                         self.handle_pattern(child, source, kind.clone())?;
@@ -380,7 +384,7 @@ impl ScopeAnalyzer {
                             kind.clone(),
                             child.start_position(),
                             child.start_byte(),
-                            false,
+                            matches!(kind, VariableKind::Var),
                         );
                     }
                     "object_pattern" | "array_pattern" | "assignment_pattern" | "rest_pattern" => {
@@ -466,12 +470,23 @@ impl ScopeAnalyzer {
         Ok(())
     }
 
-    fn handle_for_in_statement(&mut self, node: Node, _source: &str) -> Result<()> {
+    fn handle_for_in_statement(&mut self, node: Node, source: &str) -> Result<()> {
         let loop_scope_id = self.create_scope(ScopeType::Block, node);
         self.current_scope_id = loop_scope_id;
-        // Child declarations are visited in this loop scope by `visit_node`.
-        // A bare `for (x of xs)` is an assignment to an existing binding, not
-        // a declaration, so it must not create a synthetic variable here.
+        // Tree-sitter places the declaration keyword and pattern directly on
+        // for-in/of, without a variable_declarator child. A bare left operand
+        // is an assignment and must not introduce a new binding.
+        let kind = node
+            .child_by_field_name("kind")
+            .and_then(|token| match token.kind() {
+                "const" => Some(VariableKind::Const),
+                "let" => Some(VariableKind::Let),
+                "var" => Some(VariableKind::Var),
+                _ => None,
+            });
+        if let (Some(kind), Some(left)) = (kind, node.child_by_field_name("left")) {
+            self.handle_pattern(left, source, kind)?;
+        }
         Ok(())
     }
 
@@ -581,7 +596,9 @@ impl ScopeAnalyzer {
             !matches!(
                 parent.kind(),
                 "function_declaration"
+                    | "generator_function_declaration"
                     | "function_expression"
+                    | "generator_function"
                     | "arrow_function"
                     | "method_definition"
             )
@@ -868,5 +885,130 @@ mod tests {
 
         println!("Global scope variables: {:?}", global_scope.variables);
         assert!(global_scope.variables.iter().any(|v| v.name == "WbB"));
+    }
+
+    #[test]
+    fn for_in_and_of_header_bindings_use_declaration_kind_and_scope() {
+        for (header, names, kind, scope_type, hoisted) in [
+            (
+                "const item of xs",
+                vec!["item"],
+                VariableKind::Const,
+                ScopeType::Block,
+                false,
+            ),
+            (
+                "let item in xs",
+                vec!["item"],
+                VariableKind::Let,
+                ScopeType::Block,
+                false,
+            ),
+            (
+                "var item of xs",
+                vec!["item"],
+                VariableKind::Var,
+                ScopeType::Function,
+                true,
+            ),
+            (
+                "const {value: item, extra} of xs",
+                vec!["item", "extra"],
+                VariableKind::Const,
+                ScopeType::Block,
+                false,
+            ),
+            (
+                "let [first, ...rest] of xs",
+                vec!["first", "rest"],
+                VariableKind::Let,
+                ScopeType::Block,
+                false,
+            ),
+            (
+                "var {value: item} in xs",
+                vec!["item"],
+                VariableKind::Var,
+                ScopeType::Function,
+                true,
+            ),
+            (
+                "const {value = fallback, ...rest} of xs",
+                vec!["value", "rest"],
+                VariableKind::Const,
+                ScopeType::Block,
+                false,
+            ),
+            (
+                "let {outer: {inner = fallback}} of xs",
+                vec!["inner"],
+                VariableKind::Let,
+                ScopeType::Block,
+                false,
+            ),
+            (
+                "let [head = fallback, ...tail] of xs",
+                vec!["head", "tail"],
+                VariableKind::Let,
+                ScopeType::Block,
+                false,
+            ),
+        ] {
+            let source = format!("function sample(xs) {{ for ({header}) {{ sink(xs); }} }}");
+            let mut parser = JsParser::new().unwrap();
+            let tree = parser.parse(&source).unwrap();
+            let mut analyzer = ScopeAnalyzer::new();
+            analyzer.analyze(tree.root_node(), &source).unwrap();
+            for name in names {
+                let holders = analyzer
+                    .get_scopes()
+                    .values()
+                    .filter(|scope| scope.variables.iter().any(|variable| variable.name == name))
+                    .collect::<Vec<_>>();
+                assert_eq!(holders.len(), 1, "{header}: {name}");
+                assert_eq!(holders[0].scope_type, scope_type, "{header}: {name}");
+                let binding = holders[0]
+                    .variables
+                    .iter()
+                    .find(|v| v.name == name)
+                    .unwrap();
+                assert_eq!(binding.kind, kind, "{header}: {name}");
+                assert_eq!(binding.is_hoisted, hoisted, "{header}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn bare_for_in_and_of_heads_assign_existing_bindings() {
+        for operator in ["of", "in"] {
+            let source = format!(
+                "function sample(xs) {{ let item; for (item {operator} xs) {{ sink(item); }} }}"
+            );
+            let mut parser = JsParser::new().unwrap();
+            let tree = parser.parse(&source).unwrap();
+            let mut analyzer = ScopeAnalyzer::new();
+            analyzer.analyze(tree.root_node(), &source).unwrap();
+            let holders = analyzer
+                .get_scopes()
+                .values()
+                .filter(|scope| {
+                    scope
+                        .variables
+                        .iter()
+                        .any(|variable| variable.name == "item")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(holders.len(), 1, "{source}");
+            assert_eq!(holders[0].scope_type, ScopeType::Function);
+            assert_eq!(
+                holders[0]
+                    .variables
+                    .iter()
+                    .find(|v| v.name == "item")
+                    .unwrap()
+                    .kind,
+                VariableKind::Let
+            );
+        }
     }
 }

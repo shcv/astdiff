@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::analysis::{Analysis, AnalysisCallKind, AnalysisReferenceRole, AnalysisResolution};
-use crate::lineage::{semantic_container, LineageReport, MatchDecision};
+use crate::lineage::{
+    semantic_container, LineageBasis, LineageReport, LineageState, MatchDecision,
+};
 use crate::sourcemap::SourceMap;
 
 const FORMAT: &str = "astdiff.semantic-name-review.v1";
@@ -128,6 +130,17 @@ pub struct NamingCallContext {
     pub target_symbol_id: Option<String>,
 }
 
+/// Target-side lineage disposition copied from the exact validated report.
+/// Only confirmed `New` entries are eligible for new LLM suggestions;
+/// ambiguous, split, and merged entries require lineage resolution first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NamingLineage {
+    pub state: LineageState,
+    pub basis: LineageBasis,
+    pub lineage_digest: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticNameEntry {
@@ -137,6 +150,10 @@ pub struct SemanticNameEntry {
     pub semantic_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_name: Option<String>,
+    /// Opaque string-table row: equal within this exact analysis iff source
+    /// spellings are equal. Kept in redacted documents without source text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spelling_group: Option<u32>,
     pub kind: String,
     pub scope: NamingScope,
     pub declaration: NamingDeclaration,
@@ -145,6 +162,8 @@ pub struct SemanticNameEntry {
     pub references_truncated: bool,
     pub calls: Vec<NamingCallContext>,
     pub calls_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<NamingLineage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<NameProvenance>,
 }
@@ -202,6 +221,7 @@ impl SemanticNameDocument {
                 semantic_name: None,
                 generated_name: include_generated
                     .then(|| analysis.strings[symbol.name as usize].clone()),
+                spelling_group: Some(symbol.name),
                 kind: label(symbol.kind),
                 scope: NamingScope {
                     id: scope.id.to_hex(),
@@ -243,6 +263,7 @@ impl SemanticNameDocument {
                     })
                     .count()
                     > 16,
+                lineage: None,
                 provenance: None,
             });
         }
@@ -325,9 +346,51 @@ impl SemanticNameDocument {
             let mut immutable = entry.clone();
             immutable.state = NameState::Unknown;
             immutable.semantic_name = None;
+            immutable.lineage = None;
             immutable.provenance = None;
+            // Documents written before this field existed retain the older,
+            // stricter collision rule in validate().
+            if immutable.spelling_group.is_none() {
+                immutable.spelling_group = expected.spelling_group;
+            }
             if immutable != *expected {
                 bail!("semantic-name structural context was modified");
+            }
+        }
+        // Treat repeated declarations of one source spelling as one rename
+        // group. A rename must neither split that group nor merge it with a
+        // different spelling, including an unchanged peer in the same scope.
+        let entries = self
+            .symbols
+            .iter()
+            .map(|entry| (entry.symbol_id.as_str(), entry))
+            .collect::<HashMap<_, _>>();
+        let mut old_to_new = HashMap::new();
+        let mut new_to_old = HashMap::new();
+        for symbol in &analysis.symbols {
+            let entry = entries[&symbol.id.to_hex()[..]];
+            let original = analysis.strings[symbol.name as usize].as_str();
+            let final_name = if entry.state == NameState::Approved {
+                entry
+                    .semantic_name
+                    .as_deref()
+                    .expect("approved name validated")
+            } else {
+                original
+            };
+            let old_key = (symbol.scope, original);
+            let new_key = (symbol.scope, final_name);
+            if old_to_new
+                .insert(old_key, final_name)
+                .is_some_and(|prior| prior != final_name)
+            {
+                bail!("approved semantic names split an original same-scope spelling group");
+            }
+            if new_to_old
+                .insert(new_key, original)
+                .is_some_and(|prior| prior != original)
+            {
+                bail!("approved semantic names merge distinct same-scope spelling groups");
             }
         }
         Ok(())
@@ -354,7 +417,8 @@ impl SemanticNameDocument {
         }
 
         let mut prior = None;
-        let mut approved = HashSet::new();
+        let mut approved = HashMap::new();
+        let mut approved_group = HashMap::new();
         let mut replay = HashMap::new();
         for entry in &self.symbols {
             validate_hex(&entry.symbol_id)?;
@@ -367,10 +431,22 @@ impl SemanticNameDocument {
             validate_state_name(entry.state, entry.semantic_name.as_deref())?;
             if let Some(name) = &entry.semantic_name {
                 validate_text(name)?;
-                if entry.state == NameState::Approved
-                    && !approved.insert((entry.scope.id.clone(), name.clone()))
-                {
-                    bail!("approved semantic name collides in one scope");
+                if entry.state == NameState::Approved {
+                    let key = (entry.scope.id.as_str(), name.as_str());
+                    if let Some(prior_group) = approved.insert(key, entry.spelling_group) {
+                        if prior_group.is_none() || prior_group != entry.spelling_group {
+                            bail!("approved semantic name collides in one scope");
+                        }
+                    }
+                    if let Some(group) = entry.spelling_group {
+                        let group_key = (entry.scope.id.as_str(), group);
+                        if approved_group
+                            .insert(group_key, name.as_str())
+                            .is_some_and(|prior| prior != name)
+                        {
+                            bail!("approved semantic names split an original same-scope spelling group");
+                        }
+                    }
                 }
             }
             if let Some(name) = &entry.generated_name {
@@ -378,6 +454,22 @@ impl SemanticNameDocument {
             }
             if self.redacted && entry.generated_name.is_some() {
                 bail!("redacted semantic-name document contains a generated name");
+            }
+            if let Some(lineage) = &entry.lineage {
+                validate_hex(&lineage.lineage_digest)?;
+                let valid = matches!(
+                    (lineage.state, lineage.basis),
+                    (LineageState::Persistent, LineageBasis::AcceptedMatch)
+                        | (LineageState::New, LineageBasis::CompleteAnchorWindow)
+                        | (
+                            LineageState::Split | LineageState::Merged,
+                            LineageBasis::SharedSourceMapOrigin
+                        )
+                        | (LineageState::Ambiguous, LineageBasis::Unresolved)
+                );
+                if !valid {
+                    bail!("semantic-name target lineage is inconsistent");
+                }
             }
             for value in [
                 entry.kind.as_str(),
@@ -481,7 +573,69 @@ impl SemanticNameDocument {
         provenance: NameProvenance,
     ) -> Result<()> {
         validate_text(&name)?;
+        if self
+            .entry(symbol_id)?
+            .lineage
+            .as_ref()
+            .is_some_and(|lineage| lineage.state != LineageState::New)
+        {
+            bail!("only confirmed-new lineage symbols accept new naming suggestions");
+        }
         self.apply_event(symbol_id, NameState::Suggested, Some(name), provenance)
+    }
+
+    /// Apply ordered suggestion/approval pairs atomically. Each pair emits the
+    /// same two canonical events as `suggest` followed by `transition`.
+    /// The original document is unchanged if any step or final validation fails.
+    pub fn suggest_and_approve_batch<I>(
+        &mut self,
+        analysis: &Analysis,
+        suggestions: I,
+        provenance: NameProvenance,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        validate_provenance(&provenance)?;
+        let mut staged = self.clone();
+        let mut operation_ids = staged
+            .events
+            .iter()
+            .map(|event| event.operation_id.clone())
+            .collect::<HashSet<_>>();
+        for (symbol_id, name) in suggestions {
+            validate_text(&name)?;
+            if staged
+                .entry(&symbol_id)?
+                .lineage
+                .as_ref()
+                .is_some_and(|lineage| lineage.state != LineageState::New)
+            {
+                bail!("only confirmed-new lineage symbols accept new naming suggestions");
+            }
+            staged.apply_event_unvalidated(
+                &symbol_id,
+                NameState::Suggested,
+                Some(name),
+                provenance.clone(),
+                Some(&mut operation_ids),
+            )?;
+            let entry = staged.entry(&symbol_id)?;
+            if entry.state != NameState::Suggested {
+                bail!("invalid semantic-name state transition");
+            }
+            let name = entry.semantic_name.clone();
+            staged.apply_event_unvalidated(
+                &symbol_id,
+                NameState::Approved,
+                name,
+                provenance.clone(),
+                Some(&mut operation_ids),
+            )?;
+        }
+        staged.validate_against(analysis)?;
+        *self = staged;
+        Ok(())
     }
 
     pub fn transition(
@@ -509,16 +663,18 @@ impl SemanticNameDocument {
     fn entry(&self, symbol_id: &str) -> Result<&SemanticNameEntry> {
         validate_hex(symbol_id)?;
         self.symbols
-            .iter()
-            .find(|entry| entry.symbol_id == symbol_id)
+            .binary_search_by(|entry| entry.symbol_id.as_str().cmp(symbol_id))
+            .ok()
+            .map(|index| &self.symbols[index])
             .ok_or_else(|| anyhow!("unknown symbol ID"))
     }
 
     fn entry_mut(&mut self, symbol_id: &str) -> Result<&mut SemanticNameEntry> {
         validate_hex(symbol_id)?;
         self.symbols
-            .iter_mut()
-            .find(|entry| entry.symbol_id == symbol_id)
+            .binary_search_by(|entry| entry.symbol_id.as_str().cmp(symbol_id))
+            .ok()
+            .map(|index| &mut self.symbols[index])
             .ok_or_else(|| anyhow!("unknown symbol ID"))
     }
 
@@ -528,6 +684,20 @@ impl SemanticNameDocument {
         state: NameState,
         name: Option<String>,
         provenance: NameProvenance,
+    ) -> Result<()> {
+        self.apply_event_unvalidated(symbol_id, state, name, provenance, None)?;
+        self.symbols
+            .sort_by(|left, right| left.symbol_id.cmp(&right.symbol_id));
+        self.validate()
+    }
+
+    fn apply_event_unvalidated(
+        &mut self,
+        symbol_id: &str,
+        state: NameState,
+        name: Option<String>,
+        provenance: NameProvenance,
+        operation_ids: Option<&mut HashSet<String>>,
     ) -> Result<()> {
         validate_provenance(&provenance)?;
         validate_state_name(state, name.as_deref())?;
@@ -540,15 +710,18 @@ impl SemanticNameDocument {
             .checked_add(1)
             .ok_or_else(|| anyhow!("revision overflow"))?;
         let operation_id = operation_id(symbol_id, state, name.as_deref(), &provenance);
-        if self
-            .events
-            .iter()
-            .any(|event| event.operation_id == operation_id)
-        {
+        let duplicate = match operation_ids.as_ref() {
+            Some(ids) => ids.contains(&operation_id),
+            None => self
+                .events
+                .iter()
+                .any(|event| event.operation_id == operation_id),
+        };
+        if duplicate {
             return Ok(());
         }
         let event = NameEvent {
-            operation_id,
+            operation_id: operation_id.clone(),
             revision,
             symbol_id: symbol_id.to_string(),
             previous_state: entry.state,
@@ -563,9 +736,10 @@ impl SemanticNameDocument {
         entry.provenance = Some(provenance);
         self.revision = revision;
         self.events.push(event);
-        self.symbols
-            .sort_by(|left, right| left.symbol_id.cmp(&right.symbol_id));
-        self.validate()
+        if let Some(ids) = operation_ids {
+            ids.insert(operation_id);
+        }
+        Ok(())
     }
 }
 
@@ -577,6 +751,30 @@ pub fn propagate_approved_names(
 ) -> Result<SemanticNameDocument> {
     source.validate_against(source_analysis)?;
     lineage.validate_against(source_analysis, target)?;
+    propagate_validated_names(source, lineage, target)
+}
+
+/// Exact generated JavaScript inputs required to validate normalized-region
+/// lineage evidence.
+pub struct SourcePropagationInputs<'a> {
+    pub source_text: &'a str,
+    pub target_text: &'a str,
+}
+
+pub fn propagate_approved_names_with_sources(
+    source: &SemanticNameDocument,
+    lineage: &LineageReport,
+    source_analysis: &Analysis,
+    target: &Analysis,
+    inputs: SourcePropagationInputs<'_>,
+) -> Result<SemanticNameDocument> {
+    source.validate_against(source_analysis)?;
+    lineage.validate_against_with_sources(
+        source_analysis,
+        target,
+        inputs.source_text,
+        inputs.target_text,
+    )?;
     propagate_validated_names(source, lineage, target)
 }
 
@@ -620,6 +818,22 @@ fn propagate_validated_names(
         .map(|entry| (entry.symbol_id.as_str(), entry))
         .collect::<HashMap<_, _>>();
     let mut output = SemanticNameDocument::from_analysis(target, false)?;
+    let lineage_digest = lineage.digest()?;
+    let target_lineage = lineage
+        .target_lineage
+        .iter()
+        .map(|relation| (relation.symbol_id.as_str(), relation))
+        .collect::<HashMap<_, _>>();
+    for entry in &mut output.symbols {
+        let relation = target_lineage
+            .get(entry.symbol_id.as_str())
+            .ok_or_else(|| anyhow!("lineage target relation is incomplete"))?;
+        entry.lineage = Some(NamingLineage {
+            state: relation.state,
+            basis: relation.basis,
+            lineage_digest: lineage_digest.clone(),
+        });
+    }
     for matched in &lineage.matches {
         if matched.decision != MatchDecision::Accepted {
             continue;
@@ -637,7 +851,7 @@ fn propagate_validated_names(
             NameProvenance {
                 origin: "lineage".to_string(),
                 actor: None,
-                evidence_digest: Some(lineage.config_digest.clone()),
+                evidence_digest: Some(lineage_digest.clone()),
             },
         )?;
     }
@@ -880,6 +1094,70 @@ mod tests {
     }
 
     #[test]
+    fn propagated_review_only_allows_llm_suggestions_for_confirmed_new_symbols() {
+        let source = analyze(
+            "function before(value){return value+1}\
+             let removed=0;\
+             function after(left,right){return left*right}",
+        );
+        let target = analyze(
+            "class Outside{}\
+             function a(x){return x+1}\
+             class Added{}\
+             function b(x,y){return x*y}",
+        );
+        let lineage = match_analyses(&source, &target, MatcherConfig::default()).unwrap();
+        let source_names = SemanticNameDocument::from_analysis(&source, false).unwrap();
+        let mut output =
+            propagate_approved_names(&source_names, &lineage, &source, &target).unwrap();
+        let added_id = target
+            .symbols
+            .iter()
+            .find(|symbol| target.strings[symbol.name as usize] == "Added")
+            .unwrap()
+            .id
+            .to_hex();
+        let outside_id = target
+            .symbols
+            .iter()
+            .find(|symbol| target.strings[symbol.name as usize] == "Outside")
+            .unwrap()
+            .id
+            .to_hex();
+        assert_eq!(
+            output
+                .entry(&added_id)
+                .unwrap()
+                .lineage
+                .as_ref()
+                .unwrap()
+                .state,
+            LineageState::New
+        );
+        assert_eq!(
+            output
+                .entry(&outside_id)
+                .unwrap()
+                .lineage
+                .as_ref()
+                .unwrap()
+                .state,
+            LineageState::Ambiguous
+        );
+        let provenance = NameProvenance {
+            origin: "llm".to_string(),
+            actor: Some("test-model".to_string()),
+            evidence_digest: None,
+        };
+        output
+            .suggest(&added_id, "addedFeature".to_string(), provenance.clone())
+            .unwrap();
+        assert!(output
+            .suggest(&outside_id, "outsideFeature".to_string(), provenance)
+            .is_err());
+    }
+
+    #[test]
     fn event_history_requires_explicit_approval_and_detects_tampering() {
         let analysis = analyze("function a(value) { return value; }");
         let symbol = analysis.symbols[0].id.to_hex();
@@ -915,5 +1193,217 @@ mod tests {
         let mut forged = names;
         forged.symbols[0].usage.reference_count += 1;
         assert!(forged.validate_against(&first).is_err());
+    }
+
+    fn test_provenance() -> NameProvenance {
+        NameProvenance {
+            origin: "test".to_string(),
+            actor: None,
+            evidence_digest: None,
+        }
+    }
+
+    fn approve(document: &mut SemanticNameDocument, id: &str, name: &str) {
+        document
+            .suggest(id, name.to_string(), test_provenance())
+            .unwrap();
+        document
+            .transition(id, NameState::Approved, test_provenance())
+            .unwrap();
+    }
+
+    #[test]
+    fn repeated_same_scope_source_spelling_can_be_renamed_as_one_group() {
+        let source = "function f(){for(let x=0;;)break;for(let x=0;;)break}";
+        let analysis = analyze(source);
+        let ids = analysis
+            .symbols
+            .iter()
+            .filter(|symbol| analysis.strings[symbol.name as usize] == "x")
+            .map(|symbol| symbol.id.to_hex())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+        let mut document = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        for id in &ids {
+            approve(&mut document, id, "count");
+        }
+        document.validate_against(&analysis).unwrap();
+        let rendered = crate::render::render_semantic_names(
+            &document,
+            &analysis,
+            source,
+            crate::render::RenderFormat::Preserve,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "function f(){for(let count=0;;)break;for(let count=0;;)break}"
+        );
+        let mut partial = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        approve(&mut partial, &ids[0], "count");
+        assert!(partial.validate_against(&analysis).is_err());
+        let mut legacy = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        for entry in &mut legacy.symbols {
+            entry.spelling_group = None;
+        }
+        approve(&mut legacy, &ids[0], "count");
+        legacy.validate().unwrap();
+        assert!(legacy.validate_against(&analysis).is_err());
+        legacy
+            .suggest(&ids[1], "count".to_string(), test_provenance())
+            .unwrap();
+        assert!(legacy
+            .transition(&ids[1], NameState::Approved, test_provenance())
+            .is_err());
+    }
+
+    #[test]
+    fn distinct_or_unchanged_same_scope_peers_cannot_merge() {
+        let analysis = analyze("function f(){var x=1;var y=2;return x+y}");
+        let ids = analysis
+            .symbols
+            .iter()
+            .map(|symbol| {
+                (
+                    analysis.strings[symbol.name as usize].as_str(),
+                    symbol.id.to_hex(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut merged = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        approve(&mut merged, &ids["x"], "same");
+        assert!(merged
+            .suggest(&ids["y"], "same".to_string(), test_provenance())
+            .is_ok());
+        assert!(merged
+            .transition(&ids["y"], NameState::Approved, test_provenance())
+            .is_err());
+        let mut unchanged_peer = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        approve(&mut unchanged_peer, &ids["x"], "y");
+        assert!(unchanged_peer.validate_against(&analysis).is_err());
+    }
+
+    #[test]
+    fn batch_matches_sequential_events_and_serialization() {
+        let analysis = analyze("function f(){var x=1;var y=2;return x+y}");
+        let ids = analysis
+            .symbols
+            .iter()
+            .filter_map(|symbol| {
+                let original = analysis.strings[symbol.name as usize].as_str();
+                match original {
+                    "x" => Some((symbol.id.to_hex(), "count".to_string())),
+                    "y" => Some((symbol.id.to_hex(), "total".to_string())),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let provenance = test_provenance();
+        let mut sequential = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        let mut batch = sequential.clone();
+        for (id, name) in &ids {
+            sequential
+                .suggest(id, name.clone(), provenance.clone())
+                .unwrap();
+            sequential
+                .transition(id, NameState::Approved, provenance.clone())
+                .unwrap();
+        }
+        batch
+            .suggest_and_approve_batch(&analysis, ids, provenance)
+            .unwrap();
+        assert_eq!(batch, sequential);
+        assert_eq!(
+            serde_json::to_vec_pretty(&batch).unwrap(),
+            serde_json::to_vec_pretty(&sequential).unwrap()
+        );
+    }
+
+    #[test]
+    fn batch_rolls_back_invalid_id_name_lineage_and_collision() {
+        let analysis = analyze("function f(){var x=1;var y=2;return x+y}");
+        let ids = analysis
+            .symbols
+            .iter()
+            .map(|symbol| {
+                (
+                    analysis.strings[symbol.name as usize].as_str(),
+                    symbol.id.to_hex(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let original = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        let valid = (ids["x"].clone(), "count".to_string());
+        let cases = [
+            ("f".repeat(64), "missing".to_string()),
+            (ids["y"].clone(), " bad ".to_string()),
+            (ids["y"].clone(), "count".to_string()),
+        ];
+        for invalid in cases {
+            let mut document = original.clone();
+            assert!(document
+                .suggest_and_approve_batch(&analysis, [valid.clone(), invalid], test_provenance(),)
+                .is_err());
+            assert_eq!(document, original);
+        }
+        let mut unchanged_collision = original.clone();
+        assert!(unchanged_collision
+            .suggest_and_approve_batch(
+                &analysis,
+                [(ids["x"].clone(), "y".to_string())],
+                test_provenance(),
+            )
+            .is_err());
+        assert_eq!(unchanged_collision, original);
+        let mut document = original.clone();
+        document.entry_mut(&ids["y"]).unwrap().lineage = Some(NamingLineage {
+            state: LineageState::Ambiguous,
+            basis: LineageBasis::Unresolved,
+            lineage_digest: analysis
+                .source_digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        });
+        let snapshot = document.clone();
+        assert!(document
+            .suggest_and_approve_batch(
+                &analysis,
+                [valid, (ids["y"].clone(), "total".to_string())],
+                test_provenance(),
+            )
+            .is_err());
+        assert_eq!(document, snapshot);
+    }
+
+    #[test]
+    fn batch_preserves_same_spelling_group_rules() {
+        let analysis = analyze("function f(){for(let x=0;;)break;for(let x=0;;)break}");
+        let ids = analysis
+            .symbols
+            .iter()
+            .filter(|symbol| analysis.strings[symbol.name as usize] == "x")
+            .map(|symbol| symbol.id.to_hex())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+        let original = SemanticNameDocument::from_analysis(&analysis, false).unwrap();
+        let mut partial = original.clone();
+        assert!(partial
+            .suggest_and_approve_batch(
+                &analysis,
+                [(ids[0].clone(), "count".to_string())],
+                test_provenance(),
+            )
+            .is_err());
+        assert_eq!(partial, original);
+        let mut complete = original;
+        complete
+            .suggest_and_approve_batch(
+                &analysis,
+                ids.into_iter().map(|id| (id, "count".to_string())),
+                test_provenance(),
+            )
+            .unwrap();
+        complete.validate_against(&analysis).unwrap();
     }
 }

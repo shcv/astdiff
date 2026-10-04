@@ -1,17 +1,26 @@
+pub mod ambiguity;
 pub mod analysis;
 mod atomic_file;
 pub mod canonicalizer;
 pub mod cli;
+pub mod decision_review;
 pub mod diff;
 pub mod dump;
+pub mod evidence_index;
 pub mod lineage;
 pub mod mapping;
 pub mod naming;
+pub mod naming_migration;
+pub mod parameter_naming;
 pub mod parser;
 pub mod pretty;
 pub mod render;
+pub mod restore;
+pub mod restore_validation;
+pub mod review;
 pub mod scope;
 pub mod sourcemap;
+pub mod witnesses;
 
 use anyhow::Result;
 use std::fs;
@@ -25,6 +34,34 @@ use scope::ScopeAnalyzer;
 
 pub fn run(args: Args) -> Result<()> {
     match args.mode() {
+        Mode::Restore(command) => restore::run(command),
+        Mode::Evidence(command) => decision_review::run(command),
+        Mode::Analyze {
+            input_file,
+            output,
+            witnesses_output,
+        } => {
+            reject_input_overwrite(&input_file, &output)?;
+            let text = fs::read_to_string(&input_file)?;
+            let analysis = analyze_source(&input_file)?;
+            let witnesses = witnesses_output
+                .as_ref()
+                .map(|path| -> Result<_> {
+                    reject_input_overwrite(&input_file, path)?;
+                    reject_input_overwrite(&output, path)?;
+                    witnesses::WitnessDocument::extract(
+                        &analysis,
+                        &text,
+                        witnesses::WitnessLimits::default(),
+                    )
+                })
+                .transpose()?;
+            write_json(&output, &analysis)?;
+            if let Some((path, value)) = witnesses_output.as_ref().zip(witnesses.as_ref()) {
+                write_json(path, value)?;
+            }
+            Ok(())
+        }
         Mode::Map(command) => run_source_map(command),
         Mode::Lineage {
             source_file,
@@ -33,6 +70,13 @@ pub fn run(args: Args) -> Result<()> {
             source_map_target,
             allow_sources_content,
             output,
+            diagnostics_output,
+            evidence_output,
+            evidence_offset,
+            evidence_max_rows,
+            include_code,
+            diagnostic_top_k,
+            diagnostic_max_rows,
             min_score_bps,
             min_margin_bps,
             max_candidates,
@@ -43,6 +87,13 @@ pub fn run(args: Args) -> Result<()> {
             source_map_source: source_map_source.as_deref(),
             source_map_target: source_map_target.as_deref(),
             allow_sources_content,
+            diagnostics_output: diagnostics_output.as_deref(),
+            evidence_output: evidence_output.as_deref(),
+            evidence_offset,
+            evidence_max_rows,
+            include_code,
+            diagnostic_top_k,
+            diagnostic_max_rows,
             min_score_bps,
             min_margin_bps,
             max_candidates,
@@ -268,6 +319,13 @@ struct LineageRunOptions<'a> {
     source_map_source: Option<&'a std::path::Path>,
     source_map_target: Option<&'a std::path::Path>,
     allow_sources_content: bool,
+    diagnostics_output: Option<&'a std::path::Path>,
+    evidence_output: Option<&'a std::path::Path>,
+    evidence_offset: usize,
+    evidence_max_rows: usize,
+    include_code: bool,
+    diagnostic_top_k: usize,
+    diagnostic_max_rows: usize,
     min_score_bps: u32,
     min_margin_bps: u32,
     max_candidates: usize,
@@ -277,44 +335,162 @@ fn run_lineage(options: LineageRunOptions<'_>) -> Result<()> {
     if options.source_map_source.is_some() != options.source_map_target.is_some() {
         anyhow::bail!("--source-map-source and --source-map-target must be supplied together");
     }
+    let outputs = [
+        Some(options.output),
+        options.diagnostics_output,
+        options.evidence_output,
+    ];
+    for (index, output) in outputs.iter().enumerate() {
+        let Some(output) = output else {
+            continue;
+        };
+        for input in [
+            Some(options.source_file),
+            Some(options.target_file),
+            options.source_map_source,
+            options.source_map_target,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            reject_input_overwrite(input, output)?;
+        }
+        for previous in outputs[..index].iter().flatten() {
+            reject_input_overwrite(previous, output)?;
+        }
+    }
     let source = analyze_source(options.source_file)?;
     let target = analyze_source(options.target_file)?;
+    let source_text = fs::read_to_string(options.source_file)?;
+    let target_text = fs::read_to_string(options.target_file)?;
     let config = lineage::MatcherConfig {
         min_score_bps: options.min_score_bps,
         min_margin_bps: options.min_margin_bps,
         max_candidates: options.max_candidates,
         ..lineage::MatcherConfig::default()
     };
-    let report = match (options.source_map_source, options.source_map_target) {
+    let diagnostic_config = options
+        .diagnostics_output
+        .or(options.evidence_output)
+        .map(|_| lineage::DiagnosticConfig {
+            top_k: options.diagnostic_top_k,
+            max_rows: options.diagnostic_max_rows,
+        });
+    let matched = match (options.source_map_source, options.source_map_target) {
         (Some(source_map_path), Some(target_map_path)) => {
-            let source_text = fs::read_to_string(options.source_file)?;
-            let target_text = fs::read_to_string(options.target_file)?;
             let source_map =
                 read_source_map_for_lineage(source_map_path, options.allow_sources_content)?;
             let target_map =
                 read_source_map_for_lineage(target_map_path, options.allow_sources_content)?;
-            lineage::match_analyses_with_source_maps(
-                &source,
-                &target,
-                config,
-                &source_text,
-                &target_text,
-                &source_map,
-                &target_map,
-            )?
+            if let Some(diagnostics) = diagnostic_config {
+                lineage::match_analyses_with_source_maps_and_diagnostics(
+                    &source,
+                    &target,
+                    config,
+                    &source_text,
+                    &target_text,
+                    &source_map,
+                    &target_map,
+                    diagnostics,
+                )?
+            } else {
+                lineage::LineageMatchOutput {
+                    report: lineage::match_analyses_with_source_maps(
+                        &source,
+                        &target,
+                        config,
+                        &source_text,
+                        &target_text,
+                        &source_map,
+                        &target_map,
+                    )?,
+                    diagnostics: None,
+                    witnesses: None,
+                }
+            }
         }
-        (None, None) => lineage::match_analyses(&source, &target, config)?,
+        (None, None) => {
+            if let Some(diagnostics) = diagnostic_config {
+                lineage::match_analyses_with_sources_and_diagnostics(
+                    &source,
+                    &target,
+                    config,
+                    &source_text,
+                    &target_text,
+                    diagnostics,
+                )?
+            } else {
+                lineage::LineageMatchOutput {
+                    report: lineage::match_analyses_with_sources(
+                        &source,
+                        &target,
+                        config,
+                        &source_text,
+                        &target_text,
+                    )?,
+                    diagnostics: None,
+                    witnesses: None,
+                }
+            }
+        }
         _ => unreachable!("source-map flags were checked as a pair"),
     };
+    let review = options
+        .evidence_output
+        .map(|path| -> Result<_> {
+            reject_input_overwrite(options.source_file, path)?;
+            reject_input_overwrite(options.target_file, path)?;
+            if path == options.output || Some(path) == options.diagnostics_output {
+                anyhow::bail!("lineage, diagnostics and evidence need separate output paths");
+            }
+            Ok((
+                path,
+                review::build_review_packet(
+                    &source,
+                    &target,
+                    &source_text,
+                    &target_text,
+                    &matched,
+                    review::ReviewLimits {
+                        include_code: options.include_code,
+                        offset: options.evidence_offset,
+                        max_rows: options.evidence_max_rows,
+                        ..Default::default()
+                    },
+                )?,
+            ))
+        })
+        .transpose()?;
+    let report = matched.report;
     report.write(options.output)?;
+    if let Some((path, packet)) = review {
+        write_json(path, &packet)?;
+    }
+    if let (Some(path), Some(diagnostics)) = (options.diagnostics_output, matched.diagnostics) {
+        diagnostics.write(path)?;
+    }
     println!(
         "{}",
         serde_json::json!({
             "accepted": report.stats.accepted,
             "abstained": report.stats.abstained,
-            "deleted": report.stats.deleted,
-            "added": report.stats.added,
-            "ambiguous_targets": report.stats.ambiguous_targets,
+            "source_without_candidates": report.stats.source_without_candidates,
+            "target_without_candidates": report.stats.target_without_candidates,
+            "target_with_unaccepted_candidates": report.stats.target_with_unaccepted_candidates,
+            "source_lineage": {
+                "persistent": report.lineage_stats.source_persistent,
+                "deleted": report.lineage_stats.source_deleted,
+                "split": report.lineage_stats.source_split,
+                "merged": report.lineage_stats.source_merged,
+                "ambiguous": report.lineage_stats.source_ambiguous,
+            },
+            "target_lineage": {
+                "persistent": report.lineage_stats.target_persistent,
+                "new": report.lineage_stats.target_new,
+                "split": report.lineage_stats.target_split,
+                "merged": report.lineage_stats.target_merged,
+                "ambiguous": report.lineage_stats.target_ambiguous,
+            },
             "candidate_pairs": report.stats.candidate_pairs,
             "expensive_comparisons": report.stats.expensive_comparisons,
             "truncated_sources": report.stats.truncated_sources,
@@ -332,6 +508,94 @@ fn run_names(command: NameCommand) -> Result<()> {
         evidence_digest: None,
     };
     match command {
+        NameCommand::Migrate {
+            document,
+            previous_analysis,
+            source_file,
+            output,
+        } => {
+            reject_input_overwrite(&document, &output)?;
+            reject_input_overwrite(&source_file, &output)?;
+            reject_input_overwrite(&previous_analysis, &output)?;
+            let previous = SemanticNameDocument::read(&document)?;
+            let old = analysis::Analysis::read_json(&previous_analysis)?;
+            let source = fs::read(&source_file)?;
+            let current = analyze_source(&source_file)?;
+            let migrated = naming_migration::migrate_name_document_same_source(
+                &previous, &old, &current, &source,
+            )?;
+            migrated.write(&output)?;
+            println!(
+                "{}",
+                serde_json::json!({"migrated": true, "symbols": migrated.symbols.len(), "revision": migrated.revision})
+            );
+        }
+        NameCommand::ProposeParameters {
+            source_names,
+            lineage,
+            source_file,
+            target_file,
+            output,
+            assume_parameters_survive,
+            options,
+            source_map_source,
+            source_map_target,
+            allow_sources_content,
+        } => {
+            for input in [&source_names, &lineage, &source_file, &target_file] {
+                reject_input_overwrite(input, &output)?;
+            }
+            for input in [
+                options.as_ref(),
+                source_map_source.as_ref(),
+                source_map_target.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                reject_input_overwrite(input, &output)?;
+            }
+            let source = analyze_source(&source_file)?;
+            let target = analyze_source(&target_file)?;
+            let source_text = fs::read_to_string(&source_file)?;
+            let target_text = fs::read_to_string(&target_file)?;
+            let report = lineage::LineageReport::read(&lineage)?;
+            match (source_map_source, source_map_target) {
+                (Some(old), Some(new)) => report.validate_against_with_source_maps(
+                    &source,
+                    &target,
+                    &source_text,
+                    &target_text,
+                    &read_source_map_for_lineage(&old, allow_sources_content)?,
+                    &read_source_map_for_lineage(&new, allow_sources_content)?,
+                )?,
+                (None, None) if report.normalized_regions => report.validate_against_with_sources(
+                    &source,
+                    &target,
+                    &source_text,
+                    &target_text,
+                )?,
+                (None, None) => report.validate_against(&source, &target)?,
+                _ => anyhow::bail!("source maps must be supplied together"),
+            }
+            let mut settings: parameter_naming::ParameterNamingOptions = options
+                .as_ref()
+                .map(|path| read_json_bounded(path, 8 * 1024 * 1024))
+                .transpose()?
+                .unwrap_or_default();
+            if assume_parameters_survive {
+                settings.all_old_survive = true;
+            }
+            let names = SemanticNameDocument::read(&source_names)?;
+            let proposed = parameter_naming::propose_parameter_names(
+                &source, &target, &report, &names, &settings,
+            )?;
+            write_json(&output, &proposed)?;
+            println!(
+                "{}",
+                serde_json::json!({"owner_components": proposed.owners.len(), "assume_parameters_survive": settings.all_old_survive})
+            );
+        }
         NameCommand::Export {
             input_file,
             output,
@@ -440,6 +704,8 @@ fn run_names(command: NameCommand) -> Result<()> {
             let lineage = lineage::LineageReport::read(&lineage)?;
             let source = analyze_source(&source_file)?;
             let target = analyze_source(&target_file)?;
+            let source_text = fs::read_to_string(&source_file)?;
+            let target_text = fs::read_to_string(&target_file)?;
             if source_map_source.is_some() != source_map_target.is_some() {
                 anyhow::bail!(
                     "--source-map-source and --source-map-target must be supplied together"
@@ -447,8 +713,6 @@ fn run_names(command: NameCommand) -> Result<()> {
             }
             let output_document = match (source_map_source, source_map_target) {
                 (Some(source_map_path), Some(target_map_path)) => {
-                    let source_text = fs::read_to_string(&source_file)?;
-                    let target_text = fs::read_to_string(&target_file)?;
                     let source_map =
                         read_source_map_for_lineage(&source_map_path, allow_sources_content)?;
                     let target_map =
@@ -466,14 +730,20 @@ fn run_names(command: NameCommand) -> Result<()> {
                         },
                     )?
                 }
-                (None, None) => {
-                    naming::propagate_approved_names(&names, &lineage, &source, &target)?
-                }
+                (None, None) => naming::propagate_approved_names_with_sources(
+                    &names,
+                    &lineage,
+                    &source,
+                    &target,
+                    naming::SourcePropagationInputs {
+                        source_text: &source_text,
+                        target_text: &target_text,
+                    },
+                )?,
                 _ => unreachable!("source-map flags were checked as a pair"),
             };
             let rendered = if let Some(path) = render_output.as_ref() {
                 reject_input_overwrite(&target_file, path)?;
-                let target_text = fs::read_to_string(&target_file)?;
                 let format = parse_render_format(&render_format)?;
                 Some((
                     path,
@@ -491,10 +761,37 @@ fn run_names(command: NameCommand) -> Result<()> {
                 .iter()
                 .filter(|entry| entry.state == NameState::Approved)
                 .count();
+            let naming_required = output_document
+                .symbols
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .lineage
+                        .as_ref()
+                        .is_some_and(|lineage| lineage.state == lineage::LineageState::New)
+                        && entry.state == NameState::Unknown
+                })
+                .count();
+            let lineage_unresolved = output_document
+                .symbols
+                .iter()
+                .filter(|entry| {
+                    entry.lineage.as_ref().is_some_and(|lineage| {
+                        matches!(
+                            lineage.state,
+                            lineage::LineageState::Ambiguous
+                                | lineage::LineageState::Split
+                                | lineage::LineageState::Merged
+                        )
+                    })
+                })
+                .count();
             println!(
                 "{}",
                 serde_json::json!({
                     "propagated": propagated,
+                    "naming_required": naming_required,
+                    "lineage_unresolved": lineage_unresolved,
                     "revision": output_document.revision,
                     "rendered": render_output.is_some(),
                 })
@@ -534,21 +831,52 @@ fn parse_render_format(value: &str) -> Result<render::RenderFormat> {
     }
 }
 
-fn reject_input_overwrite(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
-    let input = fs::canonicalize(input)?;
-    let output = match fs::canonicalize(output) {
+fn write_json(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic_file::write(path, &[&bytes])
+}
+
+fn read_json_bounded<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<T> {
+    if fs::metadata(path)?.len() > max_bytes {
+        anyhow::bail!("JSON input exceeds the size limit");
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        anyhow::bail!("JSON input exceeds the size limit");
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn resolved_output_path(output: &std::path::Path) -> Result<std::path::PathBuf> {
+    Ok(match fs::canonicalize(output) {
         Ok(path) => path,
         Err(_) => {
-            let parent = output.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let parent = output
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
             fs::canonicalize(parent)?.join(
                 output
                     .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("rendered output has no file name"))?,
+                    .ok_or_else(|| anyhow::anyhow!("output has no file name"))?,
             )
         }
-    };
+    })
+}
+
+fn reject_input_overwrite(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    let input = resolved_output_path(input)?;
+    let output = resolved_output_path(output)?;
     if input == output {
-        anyhow::bail!("rendered output must be a separate path from the target input");
+        anyhow::bail!("output must be a separate path from every input and other output");
     }
     Ok(())
 }

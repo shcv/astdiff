@@ -12,9 +12,9 @@ identity, producer identity, and explicit loss records.
 Symbols are lexical bindings.  Property names, including class method names,
 remain syntax nodes and call properties rather than lexical symbol rows.
 
-The profile is an in-memory analysis contract.  It is separate from the
-legacy comparison dump and is not yet a portable interchange format.  In
-particular, v1 does not perform temporal-dead-zone or flow-sensitive
+The profile is an analysis contract, exportable as JSON with =astdiff analyze=.
+It is separate from the legacy comparison dump; long-term format compatibility
+is not yet promised. In particular, v1 does not perform temporal-dead-zone or flow-sensitive
 resolution, infer member/dynamic call targets, infer cross-version lineage, or
 record matcher fingerprint evidence.  Each omission is represented by a
 machine-readable loss record.
@@ -75,25 +75,23 @@ resolved bindings without materializing the full analysis tables. Lineage matche
 artifacts through structural evidence; naming records approved display labels
 against validated identities. Neither requires a cache.
 
-* Experimental persistence
-
-Isoform-backed positioned analysis and source-map caches, their schemas, and
-the =analyze=, =analysis=, and =map cache*= commands are maintained on the
-separate =isoform-cache= branch. That branch requires the joint-development
-Isoform checkout. Master has no Isoform dependency and builds from a standalone
-checkout. Packaging and reintegration of the cache remain deferred.
-
 * Commands and verification
 
 The analysis model is consumed directly by the library and these commands:
 
 #+begin_src sh
+astdiff analyze input.js --output analysis.json --witnesses-output witnesses.json
 astdiff lineage old.js new.js --output old-to-new.lineage.json
 astdiff names export old.js --output old.names.json
 astdiff names validate old.names.json --source-file old.js
 tools/benchmark-lineage.sh old.js new.js 3
 tools/check.sh
 #+end_src
+
+The analysis JSON includes identifier strings and source structure. It is not
+a redacted report. Witness export records bounded uses, scope context, and
+dependency relationships for inspection; it does not approve cross-version
+identity by itself.
 
 Tests cover deterministic model generation, patterns/imports, lexical shadowing,
 assignment roles, property boundaries, call shapes, identity validation,

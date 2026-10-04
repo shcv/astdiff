@@ -1,0 +1,101 @@
+#+TITLE: Bounded model review
+#+OPTIONS: toc:2
+
+* When to use it
+
+=tools/restore-model-runner.py= connects pending =restore= tasks to a local or
+hosted model through a subprocess protocol. It compacts evidence, saves replies,
+returns validation errors for repair, and applies a combined valid batch.
+The Rust CLI remains responsible for freshness, binding checks, and publication.
+
+The runner requires Python 3 on POSIX. A provider reads one JSON request from
+stdin and returns one JSON response on stdout. Model weights and SDKs are not
+bundled. Code excerpts are sent to the provider you explicitly configure.
+
+* Prepare, run, and resume
+
+First create a snapshot using [[file:restore-workflow.org][the restore guide]]. From this checkout,
+prepare a job with the installed binary, a model ID supported by your provider,
+and an absolute provider script path. Replace the example placeholders:
+
+#+begin_src sh
+python3 tools/restore-model-runner.py prepare restored/v1 --out jobs/v1 \
+  --astdiff "$(command -v astdiff)" --model MODEL_ID \
+  --provider-command '["python3","/path/to/provider.py"]' \
+  --batch-bytes 24000 --disambiguate
+python3 tools/restore-model-runner.py run jobs/v1 \
+  --max-calls 8 --max-request-bytes 256000 --max-attempts 4 \
+  --max-repairs 2 --timeout 120
+python3 tools/restore-model-runner.py status jobs/v1
+#+end_src
+
+The provider command is a JSON argument array; no shell evaluates it. The
+included =tools/restore-provider-codex.py= is an optional transport using an
+installed, authenticated Codex CLI. Use its absolute path in the array and a
+model available to that account. It requests structured output with tool use
+disabled; CLI compatibility is a provider requirement, not a Rust dependency.
+
+=prepare= freezes the generation, compact packets, model, instruction/schema,
+binary digest, and provider-file digests. Use a new job for a new generation.
+=run= journals each request and response, validates proposed decisions, and
+publishes once all batches are resolved. Repeating it resumes the journal.
+
+Call and request-byte budgets count across resumes; they are not token or cost
+limits. Reported provider usage is retained, and absent usage remains unknown.
+Transient errors receive bounded retries. Validation errors permit bounded
+repair; malformed responses do not silently become accepted decisions.
+
+Timeouts or crashes can leave an uncertain provider outcome. The runner stops
+instead of automatically repeating a potentially billable call. After reviewing
+the journal, =run jobs/v1 --retry-uncertain= explicitly permits that retry.
+Stale snapshots or changed pinned files stop unfinished work.
+
+=complete= and =needs_review= are terminal states. A valid =defer= leaves work
+for review without repeatedly calling the model. More context or a different
+model requires a deliberately prepared new job. There is no automatic model
+escalation or evidence retrieval.
+
+* Provider protocol
+
+A request includes =request_id=, =model=, =instruction=, =packets=, =schema=,
+=feedback=, =previous_decisions=, and =attempt=. Packets use compact binding
+and evidence IDs; return those exact IDs. The minimal reply shape is:
+
+#+begin_src json
+{
+  "request_id": "<request ID>",
+  "decisions": [
+    {"symbol_id":"B0","action":"name","name":"normalizeText","evidence":["B0:declaration"]},
+    {"symbol_id":"B1","action":"defer","name":null,"evidence":[]}
+  ],
+  "usage": {"input_tokens": 500, "output_tokens": 60}
+}
+#+end_src
+
+The example IDs must exist in the request. Return exactly one decision per
+supplied binding. Actions are =name=, =keep=, and =defer=; =keep= needs a current
+or prior name. Cite a binding's declaration or use for =name=/=keep=, plus prior
+context when retaining a prior label. =usage= is optional. Diagnostics go to
+stderr. Emit only one JSON object on stdout.
+
+For failure, return the same =request_id= and an =error= object with =message=
+and boolean =retryable=. Exit code 75 also denotes a transient failure. The
+runner owns retry limits, timing, journal state, and application.
+
+* Manual compact exchange
+
+To use a separate reviewer without the runner:
+
+#+begin_src sh
+python3 tools/restore-model-packets.py pack restored/v1 --out packets/v1 --parts 2
+# Supply the manifest instruction and packet files to the reviewer.
+# Collect compact answers in answers.jsonl.
+python3 tools/restore-model-packets.py expand packets/v1/manifest.json answers.jsonl \
+  --actor chosen-model --out decisions.jsonl
+astdiff restore apply restored/v1 --decisions decisions.jsonl --disambiguate
+#+end_src
+
+Compact answers use =symbol_id=, =action=, =name=, and =evidence=, as in the
+provider's =decisions= entries. Expansion restores full task and evidence IDs;
+it does not choose missing names or apply source changes. The normal stale-task
+and atomic-batch rules still apply.

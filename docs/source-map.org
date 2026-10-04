@@ -1,7 +1,7 @@
 #+TITLE: Source Map v3 Processing
 #+OPTIONS: toc:2
 
-* Current slice
+* Validation and queries
 
 =astdiff= has a bounded Source Map v3 decoder for regular and indexed maps,
 zero-based generated-position lookup, and two-map lookup composition.  This is
@@ -20,14 +20,13 @@ Coordinates are zero-based.  JavaScript and CSS columns are UTF-16 code-unit
 columns, not UTF-8 byte offsets.  Callers must perform an explicit conversion
 before querying from a tree-sitter byte span.
 
-* Safe CLI
+* CLI examples
 
 #+begin_src sh
-astdiff map validate bundle.js.map
-astdiff map lookup bundle.js.map --line 12 --column 8
+astdiff map validate bundle.js.map --allow-sources-content
+astdiff map lookup bundle.js.map --line 12 --column 8 --allow-sources-content
 astdiff map compose-lookup generated-to-mid.map mid-to-source.map \
-  --line 12 --column 8
-
+  --line 12 --column 8 --allow-sources-content
 #+end_src
 
 Default JSON returns mapping status, coordinate basis, and source/name indexes.
@@ -60,10 +59,6 @@ map-level =file= URL and therefore does not infer that identity.
 
 * Persistence and lineage boundary
 
-The experimental Isoform =.astsm= sidecar and its cache commands are maintained
-on the separate =isoform-cache= branch. Master queries regular and indexed
-maps directly in memory and has no Isoform dependency.
-
 Lineage consumes an explicitly supplied map as an independent evidence
 component without requiring a persisted sidecar.  It binds both raw-map
 digests, converts all symbol declaration byte offsets to UTF-16 coordinates in
@@ -73,3 +68,25 @@ Origin hashes are not serialized; reports carry only a boolean origin-evidence
 component.  Different or moved origins do not hard-delete structural
 candidates.  Source-map names remain provenance and evidence, not automatic
 semantic identity or approval.
+
+* Restoration maps
+
+=restore init/apply/update= emits a standard map from positions in the unchanged
+minified =input.js= to positions in =restored.js=. Its =sourcesContent= contains
+the hypothetical readable view. The =x_astdiff= extension preserves scoped
+binding IDs, naming decisions, provenance, and exact source/analysis hashes.
+Standard consumers can ignore that extension and still read the coordinates.
+
+The extension is naming state, not an assertion that inferred names appeared in
+the original source. Import it only with the exact input bytes; propagate it
+to another version with =restore update=. Models supply naming decisions, never
+VLQ segments or offsets. See [[file:restore-workflow.org][the restore guide]] for the lifecycle.
+
+For an independent coordinate check using Node.js:
+
+#+begin_src sh
+node tools/verify-restore-map.cjs input.js input.js.map
+#+end_src
+
+The helper checks named declaration positions with Node's SourceMap consumer.
+It does not validate every possible mapping or prove runtime equivalence.

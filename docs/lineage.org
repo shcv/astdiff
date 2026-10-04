@@ -1,138 +1,179 @@
-#+TITLE: Structural Lineage and Semantic Names
+#+TITLE: Structural lineage and reviewed names
 #+OPTIONS: toc:2
 
-* Scope
+* Two kinds of identity
 
-The lineage pipeline matches lexical symbols between two independently parsed
-JavaScript artifacts and carries explicitly approved semantic labels across
-accepted matches.  It is separate from the legacy declaration diff and rename
-map.  Analysis stable IDs are artifact-local; cross-version identity comes
-from structural context and recorded match evidence, never ID equality.
+Lineage matches lexical bindings between JavaScript versions. An analysis ID
+identifies structure inside one artifact; ID equality across versions does not
+prove continuity. A readable name is a separate, reviewable hypothesis.
 
-* Candidate pipeline
+For the integrated naming and source-map lifecycle, use [[file:restore-workflow.org][restore]]. The
+lower-level =lineage= and =names= commands described here keep match evidence,
+name suggestions, and explicit approvals in separate documents.
 
-The matcher builds identifier-erased subtree and context fingerprints in one
-pass.  Candidate generation applies the cheapest exclusions first:
+* A small example
 
-1. language, front-end, symbol-kind class, scope kind, and bounded size ratio;
-2. unique exact subtree-shape anchors;
-3. rare structural-context feature postings;
-4. bounded LSH postings for both subtree shape and usage context; and
-5. a bounded nearest-size fallback within compatible coarse buckets.
+Suppose a helper changes from =function a(b){return b.trim()}= to
+=function c(d){return d.trim().toLowerCase()}=. The spellings changed, but the
+parameter's receiver use and the enclosing function provide correspondence
+evidence. A previously approved =normalizeText= label may still be useful.
 
-Common rare/LSH postings are discarded and every source symbol has a hard
-candidate cap.  Call neighborhoods use a one-pass target-symbol reverse index,
-so index construction is linear in analysis rows and edges rather than a
-symbols-by-calls scan.  The report records the candidate and expensive-score
-counts so a benchmark can detect a regression toward all-pairs comparison.
+Now suppose two locals both start at zero. One is incremented after a successful
+match; the other after writing output. Their initializers cannot distinguish
+them. Enclosing scopes and use contexts can. If both locals have indistinguishable
+structure and uses, the evidence may remain insufficient for unique history.
 
-Surviving pairs receive fixed-point basis-point components for subtree shape,
-context, reference roles, size, and scope depth.  Unique exact anchors and
-reciprocal best candidates may be accepted.  Every non-exact acceptance must
-clear the configured score and both runner-up margins; truncated, ambiguous,
-or non-reciprocal candidates abstain.  Confidence values are deterministic,
-uncalibrated tiers, not probabilities.  The v1 matcher favors precision and
-abstention; calibrated probabilities and broader component assignment require
-labeled evaluation data.
+A naming convention can resolve presentation without resolving history. For
+example, when an added parameter is observationally interchangeable with an
+existing one, an append-order convention can keep labels stable. The resulting
+choice must remain a policy proposal, not a confirmed historical match.
 
-Lineage JSON contains digests, artifact-local stable IDs, fixed-point evidence,
-source decisions, distinct added-versus-ambiguous target rows, and aggregate
-statistics.  When explicitly supplied with both source maps it also binds the
-raw-map SHA-256 digests and records only a boolean source-map-origin evidence
-component; origin identities remain internal candidate-index data.  It does
-not emit raw source identities, paths, names, source snippets, generated
-names, literal values, or free-form text.  Reading is bounded and
-strict.  Propagation re-analyzes both source files, verifies every report row
-and stable ID, and deterministically recomputes the decisions and evidence
-before trusting a match.  A map-bound report requires the exact generated
-JavaScript bytes and both exact raw maps for validation; no map is discovered
-from a filename or adjacent path.
+* Matching pipeline
 
-* Semantic-name review JSON
+1. Parse both files and resolve lexical declarations and references. Public
+   keys, imports, unresolved globals, and nonbinding tokens remain significant.
+2. Build identifier-normalized subtree/context fingerprints. Unique exact
+   regions anchor correspondence; repeated clones need additional context.
+3. Use enclosing owners, exact syntax windows, rare features, bounded LSH
+   postings, and compatible size buckets to generate candidates.
+4. Compare syntax, roles, use neighborhoods, content overlap, and aligned-owner
+   positions. Reuse exact declaration and occurrence evidence within supported
+   owners; do not infer neighboring identities from one matched use.
+5. Require one-to-one consistency, sufficient score, and margins over competing
+   candidates on both sides. Ambiguous, truncated, or unsupported cases abstain.
 
-Semantic names live in a separate strict JSON review document; analysis
-artifacts remain immutable.  A document contains:
+Candidate caps and common-posting suppression bound expensive comparisons.
+Scores are fixed-point basis-point evidence and uncalibrated confidence tiers,
+not probabilities. Exact normalized regions can establish identities without
+establishing deletion or newness. An isolated exact local can still transfer
+incorrectly across an unresolved owner; broader revision gaps need independent
+evaluation.
 
-- exact analysis identity and the full set of symbol stable IDs;
-- bounded structural context: symbol/scope/node kinds, byte spans, ancestors,
-  child kinds, aggregate roles, and capped reference/def-use/call edges keyed
-  only by structural IDs and enum-like kinds;
-- materialized state =unknown=, =suggested=, =approved=, =rejected=, or
-  =cleared=; and
-- an append-only event stream with operation IDs, revisions, prior/new state,
-  prior/new label, origin/actor, and optional evidence digest.
+Explicitly supplied source-map pairs add origin evidence. Import module/export
+identity still matters; identical local aliases or map coordinates cannot erase
+a conflicting import identity. Maps generated by =restore= must not be treated
+as independent evidence of original history.
 
-Default export omits generated spellings.  =--include-generated-names= is an
-explicit opt-in for a reviewer that needs those spellings.  Review packets do
-not include paths, source text, snippets, string literals, arbitrary string
-table values, or free-form notes.  Labels are bounded Unicode review labels;
-they are not automatically applied as ECMAScript identifiers.
-
-Suggestions cannot propagate.  A separate approval transition is required.
-Every mutation requires =--expected-revision=, making stale agent or human
-edits fail rather than overwrite newer work.  Reject and clear operations keep
-their tombstone events.  Repeating an identical operation is idempotent.
-
-* Reconstructed output
-
-Rendering is a separate, explicit publication step.  It validates the
-semantic-name document against the exact target analysis, replaces only
-approved target declarations and resolved references, and writes a new output
-path.  The target input is never edited.  The default =pretty= format applies
-deterministic indentation and whitespace; =--format preserve= changes only
-approved identifier spans.  Both formats parse-check the recreated JavaScript
-before publication.  A semantic label that is not valid in the target's
-JavaScript context is rejected rather than quoted, truncated, or silently
-rewritten.
-
-* CLI workflow
+* Reports and relation states
 
 #+begin_src sh
-astdiff lineage old.js new.js --output old-to-new.lineage.json
+astdiff lineage old.js new.js --output lineage.json
 
-# Optional, explicit source-map evidence (the flags are a required pair).
-astdiff lineage old.js new.js --output old-to-new.lineage.json \
-  --source-map-source old.js.map --source-map-target new.js.map
+# Both maps are required together; opt in if they contain sourcesContent.
+astdiff lineage old.js new.js --output mapped-lineage.json \
+  --source-map-source old.js.map --source-map-target new.js.map \
+  --allow-sources-content
+#+end_src
 
-# Safe by default: generated spellings are omitted.
+Every source and target symbol has a relation state:
+
+| State | Basis |
+|-------+-------|
+| =persistent= | Accepted one-to-one correspondence |
+| =deleted= / =new= | Absence in a complete window between adjacent exact anchors, with no candidate elsewhere |
+| =split= / =merged= | Exact shared source-map provenance cardinality |
+| =ambiguous= | Unresolved competition, unsupported absence, clones, or truncation |
+
+Missing candidates alone do not prove deletion or newness. Structural similarity
+alone does not prove a split or merge. Only persistent relations carry ordinary
+accepted matches.
+
+Reports contain source/configuration digests, artifact-local IDs, decisions,
+fixed-point evidence, and counters. They omit paths, raw names, code, and
+literal values. Map-bound reports also bind both raw-map digests. Propagation
+re-analyzes the exact inputs and recomputes the report before trusting a match.
+
+* Suggest, approve, propagate, render
+
+#+begin_src sh
 astdiff names export old.js --output old.names.json
 
-# The symbol ID comes from the review document.
-astdiff names set old.names.json SYMBOL_ID semantic_label \
+# Copy SYMBOL_ID from old.names.json. Revisions below assume a fresh document.
+astdiff names set old.names.json SYMBOL_ID normalizeText \
   --expected-revision 0 --origin agent
 astdiff names approve old.names.json SYMBOL_ID \
   --expected-revision 1 --origin human
-
-# Optional bound validation against the exact source artifact.
 astdiff names validate old.names.json --source-file old.js
+astdiff names propagate old.names.json lineage.json old.js new.js \
+  --output new.names.json --render-output new-readable.js
 
-astdiff names propagate old.names.json old-to-new.lineage.json \
-  old.js new.js --output new.names.json
-
-# Recreate a separate readable target artifact; old.js/new.js are untouched.
+# Or render an existing review document separately.
 astdiff names render new.names.json new.js --output new-readable.js
-
-# Or publish the review document and reconstructed artifact together.
-astdiff names propagate old.names.json old-to-new.lineage.json \
-  old.js new.js --output new.names.json --render-output new-readable.js
-
-# A map-bound report must be propagated with the exact same map pair.
-astdiff names propagate old.names.json old-to-new.lineage.json \
-  old.js new.js --output new.names.json \
-  --source-map-source old.js.map --source-map-target new.js.map
 #+end_src
 
-An automated reviewer should edit only =semantic_name= through the CLI or
-produce the same strict event semantics.  Direct arbitrary JSON editing is
-supported for review, but validation rejects unknown fields, duplicate or
-reordered identities, stale event preconditions, invalid provenance tokens,
-scope collisions among approved labels, oversized documents, and mismatched
-source/lineage identities.
+A map-bound report requires the same map pair and content opt-in during
+propagation. Default exports omit generated spellings; use
+=--include-generated-names= explicitly when needed. The document records bounded
+structural context, names, state, and an append-only audit stream. States are
+=unknown=, =suggested=, =approved=, =rejected=, and =cleared=.
+
+Every edit requires an expected revision. Stale edits fail; exact repeated
+operations are idempotent. Suggestions alone do not propagate. Approved names
+cross only persistent relations; fresh suggestions on a propagated document
+require a confirmed-new binding. Ambiguous ancestry must not silently become a
+new-code claim. The separate restore workflow can assign a fresh hypothetical
+display name without claiming historical identity.
+
+Rendering writes a separate file, replaces approved declarations and resolved
+references, and validates the result. The default =pretty= format gives
+consistent indentation; =--format preserve= changes only identifier spans.
+Invalid identifiers, scope collisions, capture, and unsupported renames fail
+rather than silently changing program bindings. See the restore guide for the
+limits of binding validation versus runtime equivalence.
+
+* Inspect difficult matches
+
+#+begin_src sh
+# Redacted rejection summaries and bounded candidate samples.
+astdiff lineage old.js new.js --output lineage.json \
+  --diagnostics-output diagnostics.json \
+  --diagnostic-top-k 5 --diagnostic-max-rows 1000
+
+# A separate bounded evidence packet; code snippets require explicit opt-in.
+astdiff lineage old.js new.js --output lineage.json \
+  --evidence-output review.json --evidence-max-rows 50 --include-code
+
+# Artifact-local analysis and use witnesses, independent of a match decision.
+astdiff analyze old.js --output old.analysis.json --witnesses-output old.witnesses.json
+#+end_src
+
+Diagnostics do not alter the authoritative report. Aggregate counts cover all
+failed rows; detailed rows use deterministic stable-ID sampling and top-K caps.
+Primary rejection reasons include no candidate, truncation, insufficient score
+or neighborhood evidence, weak margins, non-reciprocity, and assigned targets.
+
+Evidence packets add bounded use witnesses and candidate context. Analysis
+exports and code-bearing packets are not redacted reports. Source excerpts can
+contain names, strings, and other input content; select the format appropriate
+to the review destination. Neither packet contents nor sampled candidates are
+ground truth.
+
+* Migration and parameter conventions
+
+Save an analysis before changing analyzer versions. A naming migration applies
+to repaired analysis of the *same source bytes*, not a new release:
+
+#+begin_src sh
+astdiff names migrate old.names.json old.analysis.json old.js --output migrated.names.json
+#+end_src
+
+Parameter naming proposals are a separate, non-mutating operation:
+
+#+begin_src sh
+astdiff names propose-parameters old.names.json lineage.json old.js new.js \
+  --output parameter-proposals.json --assume-parameters-survive
+#+end_src
+
+The flag explicitly assumes old parameters survive and selects an append-order
+policy where evidence allows. It does not prove that assumption or approve
+names. Proposals record possible identities, independent confirmations, and
+policy representatives separately. Optional =--options= supplies complete
+candidate domains and independently confirmed edges for a narrower problem.
 
 * Evaluation
 
-Use generated fixtures and reproducible public histories described in
-=docs/corpus-plan.org=.  Record exact-anchor coverage, candidates after cheap
-filters, expensive comparisons, truncations, accepted/abstained/deleted/added
-counts, precision, recall, coverage, wall time, peak memory, and deterministic
-output digests.  Identical clones and low-margin collisions must abstain.
+Use synthetic transformations and pinned public histories from
+[[file:corpus-plan.org][the evaluation plan]]. Record accepted-match errors and abstentions, candidate
+counts, truncations, inherited-name coverage, name churn, time, memory, and
+output digests. Measure naming usefulness separately from identity correctness.
+Run =tools/benchmark-lineage.sh old.js new.js 3= for reproducible local counters.

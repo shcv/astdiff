@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```sh
 cargo build                    # Debug build
 cargo build --release          # Release build
-cargo test                     # Run all tests
+cargo test                     # Rust tests
+tools/check.sh                 # Rust, Python, documentation, and shell checks
 cargo test <test_name>         # Run single test
 cargo fmt                      # Format code
 cargo fmt -- --check           # Check formatting
@@ -27,6 +28,9 @@ astdiff is an AST-based structural diff tool for JavaScript that matches renamed
 5. **Analysis IR** (`src/analysis/`) - validated in-memory AST/scope/symbol graph
 6. **Lineage** (`src/lineage.rs`) - bounded structural-context symbol matching
 7. **Semantic Names** (`src/naming.rs`) - strict audited review and propagation
+8. **Restoration** (`src/restore/`, `src/render/`) - immutable naming generations and source maps
+9. **Evidence** (`src/witnesses.rs`, `src/evidence_index.rs`, `src/decision_review.rs`) - bounded context and review packets
+10. **Model runner** (`tools/restore-model-runner.py`) - optional provider protocol, repair, and resume
 
 ### Diff Matching System (src/diff/)
 
@@ -48,12 +52,13 @@ Versioned archival/query results with integrity validation. Uses bincode + zstd 
 ### CLI (src/cli/)
 
 clap-based CLI with subcommands: diff (default), canon, map,
-lineage, names (including explicit target rendering), inspect, query, and load.
+analyze, lineage, names, evidence, restore, inspect, query, and load.
 
 ## Environment Variables
 
 - `ASTDIFF_DEBUG` - Enable debug output for fingerprint extraction
 - `ASTDIFF_PROFILE` - Show performance profiling
 
-Master builds without sibling checkouts. Experimental Isoform caches and their
-schemas/CLI commands are maintained on the separate `isoform-cache` branch.
+The core builds from a standalone checkout. Model tests use fake providers and
+do not require a model account. Keep public examples synthetic and independent
+of developer checkouts. See `spec.org` for component documentation.

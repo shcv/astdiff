@@ -21,7 +21,9 @@ paths, usernames, source text, literals, timestamps, or credentials.
 Legacy =diff=, =inspect=, debug, dump, row-query, and rename-export output is
 not a safe evidence channel: those paths may expose names, snippets, literals,
 or paths.  Private evaluation requires the dedicated redacted lineage and
-semantic-name formats.  A leakage preflight must reject absolute paths, raw
+semantic-name formats for exported structural summaries. Restore tasks and
+code-bearing evidence packets contain source excerpts and require a separately
+chosen review destination. A leakage preflight must reject absolute paths, raw
 source fragments, literal values, and key-like tokens before evidence leaves
 the isolated evaluation directory.
 
@@ -40,6 +42,19 @@ Generated tests establish one rule at a time:
 
 Each labeled match declares the correct target and acceptable abstentions.
 Names and literals are synthetic.
+
+Every source-history oracle classifies symbol relations as persistent,
+deleted, new, split, merged, or irreducibly ambiguous.  A source-level spelling
+change on a persistent identity is a separate annotation, not a failed
+identity match.  The oracle is composed independently across A' -> A, A -> B,
+and B -> B'; matcher output is never used to manufacture its own ground truth.
+
+The production report uses the same state vocabulary, but its claims are
+deliberately narrower than the oracle: missing candidates remain ambiguous
+unless a complete anchor window proves absence, and split/merge requires exact
+shared source-map-origin cardinality.  Evaluation measures every predicted
+class separately; unresolved rows must not be relabeled as new to inflate
+LLM-naming coverage.
 
 * Stage B: reproducible public histories
 
@@ -70,7 +85,8 @@ source-provided program, extension, lifecycle hook, or build script is run.
    impossible candidates before bounded LSH and component scoring.
 5. Require a one-to-one assignment, minimum evidence score, and margins over
    both source and target runner-up candidates.  Otherwise abstain.
-6. Export only redacted aggregate evidence and semantic-name review packets.
+6. Export redacted aggregate evidence; keep any source-bearing review local
+   unless the corpus permits sharing it with the selected reviewer.
 7. Propagate approved names to the next artifact only through accepted lineage
    matches; new, conflicting, split, merged, and ambiguous symbols stay open.
 
@@ -78,9 +94,15 @@ source-provided program, extension, lifecycle hook, or build script is run.
 
 Each evaluation records candidate counts after every filter, exact-anchor
 coverage, expensive comparisons, truncations, match/abstention counts,
-precision, recall, top-k accuracy, coverage, conflicts, fixed-point score and
-runner-up margins, wall time, peak memory where available, artifact size, and
-output digest.  Thread count, locale, parser, and configuration are pinned.
+top-K candidate recall, persistent-identity precision and recall,
+confirmed-new precision and recall, inherited-name coverage over persistent
+previously named symbols, source-level rename agreement, conflicts,
+split/merge handling, fixed-point score and runner-up margins, wall time, peak
+memory where available, artifact size, and output digest.  Coverage against
+all target symbols may be reported as a secondary inventory metric, but it is
+not propagation recall because genuinely new target symbols were never
+eligible to inherit a prior name.  Thread count, locale, parser, and
+configuration are pinned.
 
 The lineage workflow is complete for a corpus only when:
 

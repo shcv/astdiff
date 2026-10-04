@@ -26,3 +26,9 @@ test_*.sh
 run_*.sh
 direct_*.sh
 test-core-versions.sh
+
+# Python research-tool caches
+__pycache__/
+
+# Unpublished experiment journals
+/.local-research/

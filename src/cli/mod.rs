@@ -49,6 +49,24 @@ pub struct Args {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Restore readable names, retain decisions, and update across releases
+    Restore {
+        #[clap(subcommand)]
+        command: crate::restore::RestoreCommand,
+    },
+    /// Cache lexical evidence and prepare bounded identifier review decisions
+    Evidence {
+        #[clap(subcommand)]
+        command: crate::decision_review::EvidenceCommand,
+    },
+    /// Export the lexical analysis and optional canonical use witnesses
+    Analyze {
+        input_file: PathBuf,
+        #[clap(short, long)]
+        output: PathBuf,
+        #[clap(long)]
+        witnesses_output: Option<PathBuf>,
+    },
     /// Validate and query Source Map v3 files
     Map {
         #[clap(subcommand)]
@@ -73,6 +91,27 @@ pub enum Command {
         allow_sources_content: bool,
         #[clap(short, long, value_name = "FILE")]
         output: PathBuf,
+        /// Write a separate bounded, redacted top-candidate research packet.
+        #[clap(long, value_name = "FILE")]
+        diagnostics_output: Option<PathBuf>,
+        /// Write a bounded evidence packet for unresolved matching/naming work
+        #[clap(long)]
+        evidence_output: Option<PathBuf>,
+        /// First row in each bounded review stream
+        #[clap(long, default_value_t = 0)]
+        evidence_offset: usize,
+        /// Maximum rows per review stream (1..512)
+        #[clap(long, default_value_t = 64)]
+        evidence_max_rows: usize,
+        /// Include bounded JavaScript excerpts in the local evidence packet
+        #[clap(long, requires = "evidence_output")]
+        include_code: bool,
+        /// Retain this many scored candidates per sampled failed source row.
+        #[clap(long, default_value_t = 5)]
+        diagnostic_top_k: usize,
+        /// Deterministically sample at most this many failed source rows.
+        #[clap(long, default_value_t = 10_000)]
+        diagnostic_max_rows: usize,
         #[clap(long, default_value_t = 7200)]
         min_score_bps: u32,
         #[clap(long, default_value_t = 700)]
@@ -171,6 +210,16 @@ pub enum QueryType {
 impl Args {
     pub fn mode(&self) -> Mode {
         match &self.command {
+            Some(Command::Evidence { command }) => Mode::Evidence(command.clone()),
+            Some(Command::Analyze {
+                input_file,
+                output,
+                witnesses_output,
+            }) => Mode::Analyze {
+                input_file: input_file.clone(),
+                output: output.clone(),
+                witnesses_output: witnesses_output.clone(),
+            },
             Some(Command::Canon {
                 input_file,
                 map,
@@ -194,6 +243,7 @@ impl Args {
                     pretty: *pretty,
                 },
             },
+            Some(Command::Restore { command }) => Mode::Restore(command.clone()),
             Some(Command::Map { command }) => Mode::Map(command.clone()),
             Some(Command::Lineage {
                 source_file,
@@ -202,6 +252,13 @@ impl Args {
                 source_map_target,
                 allow_sources_content,
                 output,
+                diagnostics_output,
+                evidence_output,
+                evidence_offset,
+                evidence_max_rows,
+                include_code,
+                diagnostic_top_k,
+                diagnostic_max_rows,
                 min_score_bps,
                 min_margin_bps,
                 max_candidates,
@@ -212,6 +269,13 @@ impl Args {
                 source_map_target: source_map_target.clone(),
                 allow_sources_content: *allow_sources_content,
                 output: output.clone(),
+                diagnostics_output: diagnostics_output.clone(),
+                evidence_output: evidence_output.clone(),
+                evidence_offset: *evidence_offset,
+                evidence_max_rows: *evidence_max_rows,
+                include_code: *include_code,
+                diagnostic_top_k: *diagnostic_top_k,
+                diagnostic_max_rows: *diagnostic_max_rows,
                 min_score_bps: *min_score_bps,
                 min_margin_bps: *min_margin_bps,
                 max_candidates: *max_candidates,
@@ -276,6 +340,13 @@ impl Args {
 
 #[derive(Debug)]
 pub enum Mode {
+    Restore(crate::restore::RestoreCommand),
+    Evidence(crate::decision_review::EvidenceCommand),
+    Analyze {
+        input_file: PathBuf,
+        output: PathBuf,
+        witnesses_output: Option<PathBuf>,
+    },
     Map(SourceMapCommand),
     Lineage {
         source_file: PathBuf,
@@ -284,6 +355,13 @@ pub enum Mode {
         source_map_target: Option<PathBuf>,
         allow_sources_content: bool,
         output: PathBuf,
+        diagnostics_output: Option<PathBuf>,
+        evidence_output: Option<PathBuf>,
+        evidence_offset: usize,
+        evidence_max_rows: usize,
+        include_code: bool,
+        diagnostic_top_k: usize,
+        diagnostic_max_rows: usize,
         min_score_bps: u32,
         min_margin_bps: u32,
         max_candidates: usize,
@@ -378,6 +456,35 @@ pub enum SourceMapCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum NameCommand {
+    /// Migrate review history to a repaired analysis of identical source bytes
+    Migrate {
+        document: PathBuf,
+        previous_analysis: PathBuf,
+        source_file: PathBuf,
+        #[clap(short, long)]
+        output: PathBuf,
+    },
+    /// Propose deterministic parameter display names without approving lineage
+    ProposeParameters {
+        source_names: PathBuf,
+        lineage: PathBuf,
+        source_file: PathBuf,
+        target_file: PathBuf,
+        #[clap(short, long)]
+        output: PathBuf,
+        /// Explicitly select append-order naming under an old-parameter survival assumption
+        #[clap(long)]
+        assume_parameters_survive: bool,
+        /// Optional complete candidate domains and independently confirmed edges
+        #[clap(long)]
+        options: Option<PathBuf>,
+        #[clap(long, requires = "source_map_target")]
+        source_map_source: Option<PathBuf>,
+        #[clap(long, requires = "source_map_source")]
+        source_map_target: Option<PathBuf>,
+        #[clap(long)]
+        allow_sources_content: bool,
+    },
     /// Export a bounded review document from JavaScript
     Export {
         input_file: PathBuf,

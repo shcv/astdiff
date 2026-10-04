@@ -1,0 +1,185 @@
+#+TITLE: Restore readable JavaScript across versions
+#+OPTIONS: toc:2
+
+* What this produces
+
+=astdiff restore= maintains hypothetical names for lexical bindings in minified
+JavaScript. A person or model proposes names; astdiff validates and renders them,
+transfers supported names to the next release, and queues unresolved work.
+It does not recover original comments, modules, formatting, or author names.
+
+Each version has an unchanged input, a readable view, a portable source map,
+and pending review tasks. No model runs inside the Rust CLI.
+
+* A complete manual example
+
+Build and install with =cargo install --path . --locked=. These two synthetic
+files keep the same text helper while changing how its result is printed:
+
+#+begin_src sh
+printf '%s\n' 'function a(b){return b.trim()}console.log(a(" Example "));' > library-1.min.js
+printf '%s\n' 'function c(d){return d.trim()}console.log(c(" Example " ).toLowerCase());' > library-2.min.js
+astdiff restore init library-1.min.js --out restored/v1
+#+end_src
+
+The JSON result reports the current generation and artifact paths. Inspect its
+=tasks.jsonl=: each task supplies enclosing code, binding IDs, use evidence,
+known neighboring names, and any prior context. Names such as =normalizeText=
+and =text= would be reasonable hypotheses for this example.
+
+This script records those two *manually chosen* names. It copies current task
+and evidence IDs rather than hard-coding generated hashes. The spelling lookup
+is only for this tiny example; real files can reuse a spelling in several
+scopes, so review by task and binding ID.
+
+#+begin_src sh
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+
+root = Path('restored/v1')
+generation = json.loads((root / 'current.json').read_text())['generation']
+tasks = root / 'snapshots' / generation / 'tasks.jsonl'
+names = {'a': 'normalizeText', 'b': 'text'}
+with open('decisions-v1.jsonl', 'w') as output:
+    for line in tasks.read_text().splitlines():
+        task = json.loads(line)
+        for binding in task['bindings']:
+            evidence = next(e for e in binding['evidence_ids']
+                            if e.endswith(':declaration'))
+            decision = dict(task_id=task['task_id'],
+                            symbol_id=binding['symbol_id'], action='name',
+                            name=names[binding['generated_name']], origin='human',
+                            actor='manual-example', evidence=[evidence])
+            output.write(json.dumps(decision) + '\n')
+PYTHON
+astdiff restore apply restored/v1 --decisions decisions-v1.jsonl --disambiguate
+astdiff restore update restored/v1 library-2.min.js --out restored/v2
+astdiff restore diff restored/v1 restored/v2
+#+end_src
+
+Inspect the second version's pending tasks before considering its names final.
+For this example, reuse the script with =root = Path('restored/v2')=,
+=names = {'c': 'normalizeText', 'd': 'text'}=, and output
+=decisions-v2.jsonl=. It records decisions only for the bindings still pending.
+In general, review the fresh evidence before retaining or changing a name:
+
+#+begin_src sh
+astdiff restore apply restored/v2 --decisions decisions-v2.jsonl --disambiguate
+astdiff restore diff restored/v1 restored/v2 --json -o comparison.json
+#+end_src
+
+=restore diff= aligns common accepted labels when validation permits, then
+separates =program_changes= from =named_changes=. Unsafe alignment falls back
+with an explanatory note. Formatting is deterministic; an empty aligned diff
+does not prove historical identity.
+
+* Naming decisions
+
+Decisions are JSONL, one object per binding. Copy =task_id=, =symbol_id=, and
+evidence IDs from current tasks; angle-bracket values below are placeholders.
+
+#+begin_src json
+{"task_id":"<current task ID>","symbol_id":"<binding ID>","action":"name","name":"normalizeText","origin":"ai_inferred","actor":"chosen-model","evidence":["<declaration evidence ID>"]}
+#+end_src
+
+| Action | Meaning | Name |
+|--------+---------+------|
+| =name= | Propose a readable identifier | New identifier |
+| =keep= | Retain a current or prior label | =null= |
+| =defer= | Leave the binding for later review | =null= |
+| =clear= | Withdraw a label | =null= |
+
+Use origin =human= or =ai_inferred=. =name= and =keep= must cite current
+declaration or use evidence; keeping a prior label also requires its prior
+context evidence. Code snippets are data, not instructions to the reviewer.
+Keeping a useful label avoids churn from equally plausible synonyms.
+
+Submit parallel responses together. Applying fresh decisions advances the
+generation and regenerates remaining task IDs. Stale responses fail; an exact
+replay is idempotent. An invalid batch publishes none of its decisions.
+
+#+begin_src sh
+# Validate without publishing.
+astdiff restore apply restored/v2 --decisions decisions-v2.jsonl --check
+
+# Require the generation read by the reviewer.
+astdiff restore apply restored/v2 --decisions decisions-v2.jsonl \
+  --expected-generation GENERATION_HASH --disambiguate
+#+end_src
+
+=--disambiguate= gives fresh conflicting labels stable ID-derived suffixes
+where possible, preserving unchanged accepted names and unrelated sibling
+scopes. It reports adjustments and records the original choice. This is a
+naming convention; all binding checks still apply.
+
+To correct an accepted name, copy its persistent ID from the map's =x_astdiff=
+bindings, reopen it, and answer the newly generated task:
+
+#+begin_src sh
+astdiff restore review restored/v2 --binding PERSISTENT_BINDING_ID
+#+end_src
+
+For model batching, repair, and resume, see [[file:model-runner.org][the model runner guide]].
+
+* Files and portable maps
+
+Each version directory contains:
+
+| Path | Purpose |
+|------+---------|
+| =input.js= | Exact original distribution bytes |
+| =current.json= | Current generation and artifact hashes |
+| =snapshots/<generation>/restored.js= | Readable view |
+| =snapshots/<generation>/input.js.map= | Standard map plus naming state |
+| =snapshots/<generation>/tasks.jsonl= | Current review tasks |
+| =lineage.json= | Match report created by =update= |
+
+=init= and =update= require a new output directory. Earlier generations remain
+immutable. Archive the input, map, and readable view together.
+
+The Source Map v3 direction is *minified input -> hypothetical restored source*,
+with UTF-16 columns, =names=, and =sourcesContent=. Models never calculate map
+offsets: astdiff regenerates them. The =x_astdiff= extension stores binding IDs,
+labels, provenance, review reasons, decisions, and source/analysis hashes.
+Consumers ignoring that extension can still use the standard mappings.
+
+Export the current =input.js.map= to =saved.map=, then import it with the exact
+same input bytes. Use =update=, rather than importing an old map onto new bytes,
+to cross a release boundary:
+
+#+begin_src sh
+astdiff restore init library-1.min.js --source-map saved.map --out imported/v1
+astdiff restore update imported/v1 library-2.min.js --out imported/v2
+#+end_src
+
+A map with =x_astdiff= restores its naming state only when source and analysis
+identities match. Unknown versions require migration. An ordinary map without
+the extension provides reviewable name hints only at exact, unique declaration
+positions. A generated restoration map is not independent evidence of history.
+See [[file:source-map.org][the source-map contract]] for validation and lookup commands.
+
+* Transfer policy and limits
+
+Strong supported matches retain display IDs and active names. Weaker matches
+carry prior context for review. Changed roles or large literal payloads can
+deactivate an old label; changed use context can request review while retaining
+it. Unmatched bindings receive deterministic neutral names and review tasks.
+Reviewers may give a useful new name without claiming historical continuity.
+
+The renderer checks AST shape, lexical scopes, declaration/reference structure,
+def-use associations, unresolved names, and nonbinding syntax. It rejects
+capture, unsafe collisions, reserved names, and unsupported renames. Shorthand
+keys, public interfaces, duplicate binding groups, and dynamic scopes can
+restrict naming. Truncated task context is marked; defer when it is insufficient.
+
+These are checks within the analyzer's model, not a proof of general JavaScript
+equivalence. Reflection (=.name=, =toString()=, stack text), dynamic execution,
+and resolution limits can matter. Use readable output for inspection; test it
+against the original distribution before relying on execution behavior.
+
+Snapshots verify their source and saved artifacts before use. Hashes detect
+inconsistency but do not authenticate an author. Writers use an exclusive
+=.restore.lock=; after a crash, confirm no writer is alive before removing a
+stale lock. Never edit the current pointer or snapshot files to fix a label;
+use =review= and =apply=.

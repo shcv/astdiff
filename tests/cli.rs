@@ -171,6 +171,8 @@ fn lineage_and_semantic_names_work_end_to_end_without_leaking_default_names() {
     let first_bytes = std::fs::read(&lineage).unwrap();
     let summary: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
     assert!(summary["accepted"].as_u64().unwrap() >= 1);
+    assert!(summary["source_lineage"]["persistent"].as_u64().unwrap() >= 1);
+    assert_eq!(summary["target_lineage"]["new"], 0);
     assert!(!String::from_utf8_lossy(&first.stdout).contains("sentinelGeneratedName"));
     assert!(!String::from_utf8_lossy(&first.stdout).contains(source.to_str().unwrap()));
 
@@ -272,6 +274,9 @@ fn lineage_and_semantic_names_work_end_to_end_without_leaking_default_names() {
         "{}",
         String::from_utf8_lossy(&propagate.stderr)
     );
+    let propagation_summary: serde_json::Value = serde_json::from_slice(&propagate.stdout).unwrap();
+    assert_eq!(propagation_summary["naming_required"], 0);
+    assert_eq!(propagation_summary["lineage_unresolved"], 0);
     let propagated: serde_json::Value =
         serde_json::from_slice(&std::fs::read(propagated).unwrap()).unwrap();
     assert_eq!(propagated["redacted"], true);
@@ -279,7 +284,12 @@ fn lineage_and_semantic_names_work_end_to_end_without_leaking_default_names() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|entry| entry["semantic_name"] == "increment_value" && entry["state"] == "approved"));
+        .any(|entry| {
+            entry["semantic_name"] == "increment_value"
+                && entry["state"] == "approved"
+                && entry["lineage"]["state"] == "persistent"
+                && entry["lineage"]["basis"] == "accepted_match"
+        }));
     assert_eq!(propagated["events"].as_array().unwrap().len(), 1);
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
@@ -289,6 +299,80 @@ fn lineage_and_semantic_names_work_end_to_end_without_leaking_default_names() {
         std::fs::read_to_string(propagated_js).unwrap(),
         "function increment_value(b) {\n  return b + 1;\n}\n"
     );
+}
+
+#[test]
+fn lineage_writes_bounded_redacted_candidate_diagnostics() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.js");
+    let target = directory.path().join("target.js");
+    let lineage = directory.path().join("lineage.json");
+    let diagnostics = directory.path().join("diagnostics.json");
+    std::fs::write(
+        &source,
+        "function sentinelSourceOne(){return 1} function sentinelSourceTwo(){return 1}",
+    )
+    .unwrap();
+    std::fs::write(
+        &target,
+        "function sentinelTargetOne(){return 1} function sentinelTargetTwo(){return 1}",
+    )
+    .unwrap();
+
+    let first = command()
+        .arg("lineage")
+        .arg(&source)
+        .arg(&target)
+        .arg("--output")
+        .arg(&lineage)
+        .arg("--diagnostics-output")
+        .arg(&diagnostics)
+        .arg("--diagnostic-top-k")
+        .arg("2")
+        .arg("--diagnostic-max-rows")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_bytes = std::fs::read(&diagnostics).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+    assert_eq!(value["format"], "astdiff.lineage-diagnostics.v1");
+    assert_eq!(value["eligible_rows"], 2);
+    assert_eq!(value["sampled_rows"], 1);
+    assert_eq!(value["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(value["rows"][0]["candidates"].as_array().unwrap().len(), 2);
+    let serialized = String::from_utf8(first_bytes).unwrap();
+    for forbidden in [
+        "sentinelSourceOne",
+        "sentinelSourceTwo",
+        "sentinelTargetOne",
+        "sentinelTargetTwo",
+        source.to_str().unwrap(),
+        target.to_str().unwrap(),
+    ] {
+        assert!(!serialized.contains(forbidden));
+    }
+
+    let second = command()
+        .arg("lineage")
+        .arg(&source)
+        .arg(&target)
+        .arg("--output")
+        .arg(&lineage)
+        .arg("--diagnostics-output")
+        .arg(&diagnostics)
+        .arg("--diagnostic-top-k")
+        .arg("2")
+        .arg("--diagnostic-max-rows")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    assert_eq!(serialized.as_bytes(), std::fs::read(&diagnostics).unwrap());
 }
 
 #[test]
@@ -679,4 +763,223 @@ fn canonical_pretty_output_preserves_function_syntax_and_mapping_round_trips() {
         String::from_utf8_lossy(&applied.stderr)
     );
     assert_eq!(applied.stdout, canonical.as_bytes());
+}
+
+#[test]
+fn repaired_analysis_migration_and_parameter_proposals_remain_separate() {
+    use astdiff::{
+        analysis::Analysis,
+        naming::{NameProvenance, NameState, SemanticNameDocument},
+        parser::JsParser,
+    };
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.js");
+    let target = directory.path().join("target.js");
+    let previous_analysis = directory.path().join("previous-analysis.json");
+    let previous_names = directory.path().join("previous-names.json");
+    let migrated = directory.path().join("migrated.json");
+    let lineage = directory.path().join("lineage.json");
+    let proposals = directory.path().join("proposals.json");
+    let old_text = "function compute(first,second){return first+second;}for(let item of xs){}";
+    let new_text = "function compute(a,b,c){return a+b;}for(let element of xs){}";
+    std::fs::write(&source, old_text).unwrap();
+    std::fs::write(&target, new_text).unwrap();
+    let current =
+        Analysis::from_javascript(old_text, &JsParser::new().unwrap().parse(old_text).unwrap())
+            .unwrap();
+    let mut previous = current.clone();
+    let last = previous.symbols.last().unwrap();
+    assert_eq!(previous.strings[last.name as usize], "item");
+    assert_eq!(last.reference_count, 0);
+    previous.symbols.pop();
+    previous.validate().unwrap();
+    std::fs::write(&previous_analysis, serde_json::to_vec(&previous).unwrap()).unwrap();
+    let mut names = SemanticNameDocument::from_analysis(&previous, false).unwrap();
+    let id = previous
+        .symbols
+        .iter()
+        .find(|symbol| previous.strings[symbol.name as usize] == "first")
+        .unwrap()
+        .id
+        .to_hex();
+    let provenance = NameProvenance {
+        origin: "test".into(),
+        actor: None,
+        evidence_digest: None,
+    };
+    names
+        .suggest(&id, "firstInput".into(), provenance.clone())
+        .unwrap();
+    names
+        .transition(&id, NameState::Approved, provenance)
+        .unwrap();
+    names.write(&previous_names).unwrap();
+    let result = command()
+        .args(["names", "migrate"])
+        .arg(&previous_names)
+        .arg(&previous_analysis)
+        .arg(&source)
+        .arg("-o")
+        .arg(&migrated)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let migrated_doc = SemanticNameDocument::read(&migrated).unwrap();
+    migrated_doc.validate_against(&current).unwrap();
+    assert_eq!(&migrated_doc.events[..names.events.len()], &names.events);
+    assert!(migrated_doc
+        .symbols
+        .iter()
+        .any(|entry| entry.state == NameState::Approved
+            && entry.semantic_name.as_deref() == Some("firstInput")));
+    assert_eq!(migrated_doc.symbols.len(), names.symbols.len() + 1);
+    let lineage_result = command()
+        .arg("lineage")
+        .arg(&source)
+        .arg(&target)
+        .arg("-o")
+        .arg(&lineage)
+        .output()
+        .unwrap();
+    assert!(
+        lineage_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lineage_result.stderr)
+    );
+    let unchanged = std::fs::read(&migrated).unwrap();
+    let proposed = command()
+        .args(["names", "propose-parameters"])
+        .arg(&migrated)
+        .arg(&lineage)
+        .arg(&source)
+        .arg(&target)
+        .args(["--assume-parameters-survive", "-o"])
+        .arg(&proposals)
+        .output()
+        .unwrap();
+    assert!(
+        proposed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proposed.stderr)
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&proposals).unwrap()).unwrap();
+    let owner = result["owners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|owner| owner["source_parameter_ids"].as_array().unwrap().len() == 2)
+        .unwrap();
+    assert_eq!(owner["proposals"][0]["proposed_name"], "firstInput");
+    assert_eq!(
+        owner["proposals"][0]["historical_identity_confirmed"],
+        false
+    );
+    assert_eq!(owner["proposals"][2]["target_slot"], 2);
+    assert_eq!(unchanged, std::fs::read(&migrated).unwrap());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), new_text);
+    let mut forged: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lineage).unwrap()).unwrap();
+    forged["target_digest"] = serde_json::Value::String("0".repeat(64));
+    std::fs::write(&lineage, serde_json::to_vec(&forged).unwrap()).unwrap();
+    let denied = command()
+        .args(["names", "propose-parameters"])
+        .arg(&migrated)
+        .arg(&lineage)
+        .arg(&source)
+        .arg(&target)
+        .arg("-o")
+        .arg(&proposals)
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+}
+
+#[test]
+fn review_export_is_bounded_redacted_and_cannot_overwrite_inputs() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.js");
+    let target = directory.path().join("target.js");
+    let analysis = directory.path().join("analysis.json");
+    let witnesses = directory.path().join("witnesses.json");
+    let report = directory.path().join("lineage.json");
+    let review = directory.path().join("review.json");
+    let old = "function secretMarker(a,b){return a+b;}";
+    let new = "function changedMarker(x,a,b){return x+a+b;}";
+    std::fs::write(&source, old).unwrap();
+    std::fs::write(&target, new).unwrap();
+    let analyzed = command()
+        .arg("analyze")
+        .arg(&source)
+        .arg("-o")
+        .arg(&analysis)
+        .arg("--witnesses-output")
+        .arg(&witnesses)
+        .output()
+        .unwrap();
+    assert!(
+        analyzed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&analyzed.stderr)
+    );
+    astdiff::analysis::Analysis::read_json(&analysis).unwrap();
+    let export = |include_code: bool| {
+        let mut command = command();
+        command
+            .arg("lineage")
+            .arg(&source)
+            .arg(&target)
+            .arg("-o")
+            .arg(&report)
+            .arg("--evidence-output")
+            .arg(&review)
+            .args(["--diagnostic-top-k", "2"]);
+        if include_code {
+            command.arg("--include-code");
+        }
+        command.output().unwrap()
+    };
+    let redacted = export(false);
+    assert!(
+        redacted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&redacted.stderr)
+    );
+    let bytes = std::fs::read(&review).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("secretMarker"));
+    let again = export(false);
+    assert!(again.status.success());
+    assert_eq!(bytes, std::fs::read(&review).unwrap());
+    let visible = export(true);
+    assert!(visible.status.success());
+    let packet: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&review).unwrap()).unwrap();
+    assert!(packet["code_included"].as_bool().unwrap());
+    assert!(packet["unresolved_sources"].as_array().unwrap().len() <= 64);
+    assert!(packet.to_string().contains("secretMarker"));
+    let denied = command()
+        .arg("lineage")
+        .arg(&source)
+        .arg(&target)
+        .arg("-o")
+        .arg(directory.path().join("./source.js"))
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), old);
+    let collided = command()
+        .arg("lineage")
+        .arg(&source)
+        .arg(&target)
+        .arg("-o")
+        .arg(&report)
+        .arg("--evidence-output")
+        .arg(directory.path().join("./lineage.json"))
+        .output()
+        .unwrap();
+    assert!(!collided.status.success());
 }

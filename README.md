@@ -1,240 +1,160 @@
 # astdiff
 
-A high-performance AST-based structural diff tool for JavaScript that intelligently matches renamed functions and variables in minified or obfuscated code.
+Compare JavaScript structure across versions, including minified code whose
+identifiers change on every build. Assign readable names once, carry supported
+names into the next version, and review the remaining changes.
 
-## Overview
+`astdiff` offers two main workflows:
 
-`astdiff` analyzes JavaScript files at the Abstract Syntax Tree (AST) level to identify structural changes between versions, even when functions and variables have been renamed. Unlike traditional text-based diffs, it understands code structure and can match semantically equivalent code blocks.
+- **Compare code:** find matching declarations and inspect structural changes.
+- **Restore readable views:** maintain hypothetical names chosen by a person or
+  model, export source maps, and compare successive readable versions.
 
-### Key Features
+Restored names describe inferred purpose. They are not a recovery of the
+original names, and structural matches can be uncertain.
 
-- **Intelligent Matching**: Uses MinHash signatures and structural fingerprinting to match renamed functions
-- **Minified Code Support**: Designed to work with heavily minified/obfuscated JavaScript
-- **Fast Performance**: Parallel processing and optimized algorithms handle large files efficiently
-- **Multiple Output Formats**: Detailed unified, summary, compact, and JSON outputs
-- **Rename Exports**: Save detected old-to-new declaration names as YAML
-- **Validated Dumps**: Save and inspect versioned analysis results with integrity checks
-- **Analysis IR**: Deterministic, language-neutral AST/scope/symbol data shared by lineage and naming
-- **Version Lineage**: Match symbols through identifier-erased structural context with bounded candidate indexes, two-sided margins, and explicit abstention
-- **Semantic Name Review**: Export strict bounded JSON, record audited suggestions and approvals, and propagate only approved labels
-- **Source Map v3 Queries**: Strict bounded VLQ validation, indexed lookup, and two-map position composition with redacted output defaults
+## Install
 
-## Installation
+From a checkout of this repository, with Rust and Cargo installed:
 
-```bash
-cargo install --path .
+```sh
+cargo install --path . --locked
+astdiff --help
 ```
 
-Or build from source:
+The core CLI is standalone. Optional model helpers use Python 3 on POSIX;
+no model weights, AI SDK, or model service are required for manual review.
 
-```bash
-cargo build --release
-./target/release/astdiff --help
-```
+## Compare two versions
 
-## Usage
-
-### Basic Diff
-
-Compare two JavaScript files:
-
-```bash
-astdiff file1.js file2.js
-```
-
-### Output Formats
-
-Choose the amount and representation of output:
-
-```bash
-# Detailed unified view (default)
-astdiff old.js new.js
-
-# Summary without declaration bodies
-astdiff old.js new.js --summary
-
-# Compact location summary
-astdiff old.js new.js --compact
-
-# JSON output for programmatic use
-astdiff old.js new.js --format json
-```
-
-### Advanced Options
-
-```bash
-# Export detected declaration renames (old name -> new name)
+```sh
+astdiff old.js new.js                         # detailed structural diff
+astdiff old.js new.js --summary               # omit declaration bodies
+astdiff old.js new.js --format json           # machine-readable output
 astdiff old.js new.js --export-mappings renames.yaml
-
-# Save analysis for later load/query inspection
-astdiff old.js new.js --dump analysis.astdump
 ```
 
-### Working with Dumps
+For example, a change from `function a(b) { return b.trim(); }` to
+`function c(d) { return d.trim().toLowerCase(); }` may preserve the function's
+role while changing its body. Identifier spelling alone does not determine
+whether declarations correspond.
 
-Save and inspect analysis results. Dumps are not accepted as inputs to a new
-comparison; they are archival/query artifacts.
+## Keep readable names across versions
 
-```bash
-# Create a comprehensive dump
-astdiff v1.js v2.js --dump comparison.astdump
+Start with a published JavaScript file and create a review directory:
 
-# Query the dump
-astdiff query comparison.astdump find functionName
-astdiff query comparison.astdump match functionName
-astdiff query comparison.astdump unmatched-from1
-astdiff query comparison.astdump validate v1.js v2.js
-
-# Load and display the dump
-astdiff load comparison.astdump
+```sh
+astdiff restore init library-1.min.js --out restored/v1
 ```
 
-### Language-neutral analysis
+The command reports paths to `restored.js`, `input.js.map`, and `tasks.jsonl`.
+Give the tasks to a person or model and save its structured naming decisions.
+Then apply the decisions and move to the next version:
 
-The in-memory `Analysis::from_javascript` adapter records the syntax tree,
-lexical scopes and bindings, resolved identifier references, call shapes,
-artifact-local IDs, provenance, and explicit unsupported features. Comparison
-uses resolved bindings to recognize local renames while retaining changes to
-unresolved globals, property names, imported keys, and string contents.
+```sh
+astdiff restore apply restored/v1 --decisions decisions-v1.jsonl --disambiguate
+astdiff restore update restored/v1 library-2.min.js --out restored/v2
+astdiff restore apply restored/v2 --decisions decisions-v2.jsonl --disambiguate
+astdiff restore diff restored/v1 restored/v2
+```
 
-Temporal-dead-zone and flow-sensitive resolution, dynamic call targets, and
-matcher fingerprints remain listed as analysis losses. See
-[the Analysis IR v1 contract](docs/analysis-ir.org).
+The second decision file answers only the new version's pending tasks; skip
+that `apply` when there are none. Supported matches retain earlier names.
+New bindings, ambiguous transfers, and changed roles get review tasks.
 
-Isoform-backed analysis and source-map caches are experimental and maintained
-on the separate `isoform-cache` branch. Master builds without Isoform or a
-sibling checkout; its analysis, lineage, naming, and raw source-map queries
-operate in memory.
+After accepting `normalizeText` and `text` for the example above, the readable
+comparison can show:
 
-### Version lineage and semantic names
+```diff
+ function normalizeText(text) {
+-  return text.trim();
++  return text.trim().toLowerCase();
+ }
+```
 
-Create a redacted lineage report and a semantic-name review document:
+This is an illustrative naming choice, not a claim that these were the original
+identifiers. Naming revisions are reported separately from program changes.
+The input distribution remains unchanged.
 
-```bash
-astdiff lineage old.js new.js --output old-to-new.lineage.json
-# Optional source-map evidence; both flags are required together.
-astdiff lineage old.js new.js --output old-to-new.lineage.json \
-  --source-map-source old.js.map --source-map-target new.js.map
+See the [restore guide](docs/restore-workflow.org) for a complete manual example,
+decision format, source-map reuse, corrections, and limitations. The
+[model runner guide](docs/model-runner.org) covers bounded, resumable model
+requests and the provider protocol.
+
+## Inspect lineage and manage explicit approvals
+
+For lower-level control, keep match evidence and name approvals in separate
+documents:
+
+```sh
+astdiff lineage old.js new.js --output lineage.json
 astdiff names export old.js --output old.names.json
-```
 
-The export omits generated spellings by default. After selecting a symbol ID
-from the document, an agent or human can suggest a label; a separate explicit
-approval is required before propagation:
-
-```bash
-astdiff names set old.names.json SYMBOL_ID semantic_label \
+# Replace SYMBOL_ID with an ID from old.names.json.
+astdiff names set old.names.json SYMBOL_ID normalizeText \
   --expected-revision 0 --origin agent
 astdiff names approve old.names.json SYMBOL_ID \
   --expected-revision 1 --origin human
-astdiff names validate old.names.json --source-file old.js
-astdiff names propagate old.names.json old-to-new.lineage.json \
-  old.js new.js --output new.names.json
-
-# Recreate a readable target artifact; the minified input is never modified
-astdiff names render new.names.json new.js --output new-readable.js
-
-# Propagation can publish the review document and reconstructed JavaScript together
-astdiff names propagate old.names.json old-to-new.lineage.json \
-  old.js new.js --output new.names.json --render-output new-readable.js
+astdiff names propagate old.names.json lineage.json old.js new.js \
+  --output new.names.json --render-output new-readable.js
 ```
 
-Each edit appends a deterministic audit event and uses an expected revision so
-stale edits fail. Only approved labels cross accepted one-to-one matches;
-ambiguous or low-margin symbols remain unknown. See
-[the lineage and naming contract](docs/lineage.org).
+This `names` workflow requires explicit approval before propagation. The
+`restore` workflow instead applies validated naming decisions to immutable
+generations. Their decision files are different formats. See the
+[lineage and naming contract](docs/lineage.org).
 
-Rendering is an explicit output operation. It applies approved names to target
-declarations and resolved references, preserves the target input bytes, and
-parse-checks the recreated artifact. `--format preserve` changes only approved
-identifier spans; the default `pretty` format uses deterministic indentation
-and whitespace.
+## Other useful commands
 
-The staged path from generated fixtures through reproducible public histories
-to optional externally provisioned lineage corpora is documented in
-[the corpus plan](docs/corpus-plan.org).
+```sh
+# Save and inspect a comparison; dumps are not inputs to a new comparison.
+astdiff old.js new.js --dump comparison.astdump
+astdiff load comparison.astdump
+astdiff query comparison.astdump match functionName
 
-Run `tools/benchmark-lineage.sh OLD.js NEW.js RUNS` to record matcher
-latency, candidate reduction, expensive comparisons, decisions, truncations,
-and deterministic report digests.
-
-### Other Commands
-
-```bash
-# Validate and query Source Map v3 coordinates
-astdiff map validate bundle.js.map
-astdiff map lookup bundle.js.map --line 12 --column 8
-astdiff map compose-lookup generated-to-mid.map mid-to-source.map --line 12 --column 8
-
-# Canonicalize JavaScript (normalize variable names)
+# Normalize local identifiers or inspect a declaration.
 astdiff canon input.js
+astdiff inspect input.js functionName
 
-# Generate an editable canonical-name mapping
-astdiff canon input.js --map
-
-# Apply an edited canonical-name mapping
-astdiff canon input.js --map mapping.txt
-
-# Inspect a specific declaration
-astdiff inspect file.js functionName
-astdiff inspect file.js functionName --compare-file other.js
-
+# Validate and query a map (zero-based lines and UTF-16 columns).
+astdiff map validate bundle.js.map --allow-sources-content
+astdiff map lookup bundle.js.map --line 0 --column 8 --allow-sources-content
 ```
 
-Source-map output uses zero-based UTF-16 columns and emits only source/name
-indexes by default. See [the Source Map v3 contract](docs/source-map.org).
+Map queries omit source paths and names unless explicitly requested. Restore
+maps point from minified input positions to the hypothetical readable source;
+their `x_astdiff` extension stores naming history. See the
+[source-map contract](docs/source-map.org).
 
-## How It Works
+## How matching works
 
-1. **Parsing**: Uses tree-sitter to parse JavaScript into ASTs
-2. **Declaration Extraction**: Identifies all functions, variables, classes, imports, and exports
-3. **Structural Hashing**: Creates hash signatures for each declaration's AST structure
-4. **MinHash Signatures**: Generates compact signatures for efficient similarity estimation
-5. **Optional Fingerprinting**: With `--fingerprints`, extracts strings, constants, and API calls as matching evidence
-6. **Parallel Matching**: Uses parallel algorithms to find best legacy diff matches between declarations
-7. **Change Detection**: Identifies additions, deletions, modifications, and renames
+The JavaScript parser resolves lexical bindings and uses. The matcher compares
+identifier-normalized syntax, enclosing scopes, use patterns, and neighboring
+declarations. Exact regions anchor the search; bounded candidate indexes and
+checks in both directions limit ambiguous transfers. A low-confidence match
+can remain unresolved instead of acquiring a potentially misleading name.
 
-## Performance
+Rendering checks parsing and binding preservation, including collisions and
+variable capture. These checks do not prove general runtime equivalence:
+reflection, dynamic code, unsupported syntax, and mistaken inferred names
+remain limits. Use readable output for inspection and qualify executable
+output with the program's own tests.
 
-Optimized for large minified files:
-- Parallel extraction and matching algorithms
-- Efficient u64-based structural hashing
-- MinHash filtering reduces comparison complexity from O(n²) to manageable levels
+## Development
 
-## Output Interpretation
-
-The tool reports several types of changes:
-
-- **Added/Removed Functions**: New or deleted declarations
-- **Modified Functions**: Structurally changed but matched declarations
-- **Renamed Functions**: Legacy declaration matches with different names (hidden by default); use `lineage` for evidence-bearing propagation
-- **Structural Similarity**: Overall percentage of matched declarations
-
-Example output:
-```
-Structural similarity: 98.5%
-Matched declarations: 7483/7490 vs 7501
-Changes: 18 additions, 7 deletions, 10 modifications (+ 7206 renames)
+```sh
+cargo build --locked
+tools/check.sh
+tools/benchmark-lineage.sh old.js new.js 3
 ```
 
-## Environment Variables
+The full checks require Rustfmt, Clippy, Python 3, and ShellCheck. Node.js enables
+additional runtime checks. Tests use synthetic inputs and fake model providers;
+they do not require a model account.
 
-- `ASTDIFF_DEBUG`: Enable debug output for fingerprint extraction
-- `ASTDIFF_PROFILE`: Show performance profiling information
-
-## Building from Source
-
-Requirements:
-
-- Current stable Rust
-- A C compiler (for tree-sitter)
-
-```bash
-git clone https://github.com/shcv/astdiff
-cd astdiff
-cargo build --release
-```
+Further documentation: [analysis IR](docs/analysis-ir.org),
+[evaluation plan](docs/corpus-plan.org), and [next steps](docs/future-work.org).
 
 ## License
 
-MIT License - see LICENSE file for details
+MIT. See [LICENSE](LICENSE).
